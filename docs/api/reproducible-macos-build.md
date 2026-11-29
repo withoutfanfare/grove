@@ -39,6 +39,22 @@ The macOS runner, Node 22 patch version and stable Rust toolchain can change. Th
 lane repeats the recorded source and dependency inputs; it does not promise
 byte-for-byte identical app bundles across toolchain or SDK updates.
 
+## Update the CLI pin
+
+After rebuilding, testing and committing a change in the sibling CLI checkout,
+run these checks from the app checkout:
+
+```sh
+git -C ../grove-cli diff --exit-code HEAD -- grove
+git -C ../grove-cli rev-parse HEAD
+shasum -a 256 ../grove-cli/grove
+```
+
+Review the commit, then set `revision` and `sha256` in `src-tauri/sidecar.lock.json`
+to those values. Keep `version` in sync with the CLI version at that revision.
+Run `npm run prepare-sidecar` to verify the copy, then commit the updated pin.
+CI needs access to the CLI commit before it builds the app.
+
 ## Build from a clean checkout
 
 Prerequisites are macOS, Xcode Command Line Tools, Node 22, npm, stable Rust,
