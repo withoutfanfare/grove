@@ -389,19 +389,21 @@ pub fn write_config_file(
     
     // For existing files, validate the canonical path
     // For new files, validate the parent directory
-    if path.exists() {
+    let path = if path.exists() || path.is_symlink() {
         let canonical = path.canonicalize().map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to canonicalize path: {}", e))
         })?;
         ensure_within_any_root(&canonical, &roots)?;
-    } else if let Some(parent) = path.parent() {
-        if parent.exists() {
+        canonical
+    } else {
+        if let Some(parent) = path.parent().filter(|p| p.exists()) {
             let canonical_parent = parent.canonicalize().map_err(|e| {
                 WtError::new("IO_ERROR", format!("Failed to canonicalize parent: {}", e))
             })?;
             ensure_within_any_root(&canonical_parent, &roots)?;
         }
-    }
+        path
+    };
 
     // Write with restrictive permissions (0600) and backup
     write_text_file_atomic(&path, content, 0o600, true)?;
@@ -621,6 +623,18 @@ fn parse_bool(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_config_edits_preserve_the_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings");
+        let link = dir.path().join(".groveconfig");
+        std::fs::write(&target, "DEFAULT_BASE=old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_config_file(ConfigLayer::Project, dir.path().to_str(), None, "DEFAULT_BASE=main").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "DEFAULT_BASE=main");
+    }
 
     #[test]
     fn selected_config_file_is_the_edit_target() {
