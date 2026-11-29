@@ -1325,6 +1325,13 @@ pub fn derive_repo_name(url: String) -> Option<String> {
     wt::derive_repo_name_from_url(&url)
 }
 
+fn gh_executable(dirs: impl Iterator<Item = PathBuf>) -> Result<PathBuf, WtError> {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.filter(|dir| dir.is_absolute()).map(|dir| dir.join("gh"))
+        .find(|path| path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .ok_or_else(|| WtError::new("GH_NOT_FOUND", "GitHub CLI (gh) was not found on PATH or in the Homebrew bin directories"))
+}
+
 /// Fetch PR branch name and title from GitHub using the `gh` CLI
 ///
 /// Executes `gh pr view <number> --json headRefName,title` in the context
@@ -1350,26 +1357,13 @@ pub async fn fetch_pr_branch(
         .map(|w| w.path.clone())
         .ok_or_else(|| WtError::new("NO_WORKTREES", "Repository has no worktrees".to_string()))?;
 
-    let output = Command::new("gh")
-        .args([
-            "pr",
-            "view",
-            &pr_number.to_string(),
-            "--json",
-            "headRefName,title",
-        ])
-        .current_dir(&repo_path)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                WtError::new(
-                    "GH_NOT_FOUND",
-                    "GitHub CLI (gh) is not installed or not on PATH. Install it from https://cli.github.com".to_string(),
-                )
-            } else {
-                WtError::new("GH_FAILED", format!("Failed to execute gh: {}", e))
-            }
-        })?;
+    let output = spawn_blocking(move || {
+        let env_path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&env_path).chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+        let mut cmd = Command::new(gh_executable(dirs)?);
+        cmd.args(["pr", "view", &pr_number.to_string(), "--json", "headRefName,title"]).current_dir(repo_path);
+        crate::process_runner::run(cmd, std::time::Duration::from_secs(30), 1024 * 1024)
+    }).await.map_err(|e| WtError::spawn_error(e.to_string()))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2133,6 +2127,17 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pr_lookup_finds_an_executable_in_gui_search_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gh");
+        std::fs::write(&file, "").unwrap();
+        assert!(gh_executable([dir.path().into()].into_iter()).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(gh_executable([dir.path().into()].into_iter()).unwrap(), file);
+    }
+
     #[test]
     fn registration_accepts_bare_repository_directories() {
         let dir = tempfile::tempdir().unwrap();
