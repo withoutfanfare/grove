@@ -218,8 +218,14 @@ fn build_worktree_item(
     repo_name: &str,
     worktree: &Worktree,
 ) -> Result<tauri::menu::MenuItem<Wry>, Box<dyn std::error::Error>> {
+    let (item_id, display_name) = worktree_item(repo_name, worktree);
+    Ok(MenuItemBuilder::with_id(item_id, display_name).build(app)?)
+}
+
+fn worktree_item(repo_name: &str, worktree: &Worktree) -> (String, String) {
     // Build display name with status indicators
-    let mut display_name = worktree.branch.clone();
+    let target = wt::pull_target_label(worktree);
+    let mut display_name = if worktree.branch.is_empty() { format!("Detached HEAD — {target}") } else { target.clone() };
 
     // Add dirty indicator if worktree has uncommitted changes
     if worktree.dirty {
@@ -232,9 +238,9 @@ fn build_worktree_item(
     }
 
     // Menu item ID encodes repo:branch for the event handler
-    let item_id = format!("wt:{}:{}", repo_name, worktree.branch);
+    let item_id = format!("wt:{}:{}", repo_name, target);
 
-    Ok(MenuItemBuilder::with_id(item_id, display_name).build(app)?)
+    (item_id, display_name)
 }
 
 // ============================================================================
@@ -352,6 +358,20 @@ fn rebuild_tray_menu(app: &AppHandle) {
             if let Ok(menu) = build_tray_menu(app) {
                 let _ = tray.set_menu(Some(menu));
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn detached_menu_rows_focus_their_individual_paths() {
+        for path in ["/fixture/one", "/fixture/two"] {
+            let wt = serde_json::from_value(serde_json::json!({"branch":"","path":path,"sha":"abcd","dirty":false})).unwrap();
+            let (id, label) = super::worktree_item("repo", &wt);
+            assert_eq!(id, format!("wt:repo:{path}"));
+            assert!(label.contains(path));
         }
     }
 }

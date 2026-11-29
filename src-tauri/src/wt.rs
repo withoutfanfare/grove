@@ -902,7 +902,7 @@ pub fn remove_worktree(
 /// Uses execute_wt_json_result to handle non-zero exit codes gracefully,
 /// since `wt pull` returns valid JSON with success=false on failures like
 /// dirty worktrees or merge conflicts.
-fn pull_target_label(worktree: &Worktree) -> String {
+pub(crate) fn pull_target_label(worktree: &Worktree) -> String {
     if worktree.branch.trim().is_empty() {
         worktree.path.clone()
     } else {
@@ -2298,6 +2298,14 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
     // Get health data
     let health = get_health(app, repo_name)?;
 
+    Ok(format_health_report(&health, repo_name))
+}
+
+fn health_label<'a>(branch: &'a str, path: Option<&'a str>) -> &'a str {
+    if branch.is_empty() || branch == "(detached)" { path.unwrap_or("(detached)") } else { branch }
+}
+
+fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
     // Get current timestamp
     let now = chrono::Local::now();
     let timestamp = now.format("%Y-%m-%d %H:%M").to_string();
@@ -2311,10 +2319,11 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
 
     // Summary
     report.push_str("## Summary\n");
-    report.push_str(&format!(
-        "- **Overall Grade**: {} ({}%)\n",
-        health.overall_grade, health.overall_score
-    ));
+    if health.overall_grade == crate::types::HealthGrade::Unknown {
+        report.push_str("- **Overall Grade**: Unknown\n");
+    } else {
+        report.push_str(&format!("- **Overall Grade**: {} ({}%)\n", health.overall_grade, health.score.unwrap_or(health.overall_score)));
+    }
     report.push_str(&format!("- **Total Worktrees**: {}\n", health.worktree_count));
     report.push_str(&format!(
         "- **Healthy**: {} ({:.0}%)\n",
@@ -2357,7 +2366,9 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
         };
         report.push_str(&format!(
             "| {} | {} | {} | {} |\n",
-            wt.branch, wt.grade, wt.score, issues_str
+            health_label(&wt.branch, wt.path.as_deref()), wt.grade,
+            if wt.grade == crate::types::HealthGrade::Unknown { "Unknown".into() } else { wt.score.to_string() },
+            issues_str
         ));
     }
 
@@ -2372,12 +2383,12 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
             };
             report.push_str(&format!(
                 "- {} **{}**: {} ({})\n",
-                severity_icon, issue.severity, issue.message, issue.worktree
+                severity_icon, issue.severity, issue.message, health_label(&issue.worktree, issue.path.as_deref())
             ));
         }
     }
 
-    Ok(report)
+    report
 }
 
 // ============================================================================
@@ -2490,6 +2501,24 @@ mod tests {
         assert_eq!(clone_args(url, None, Some("develop")).unwrap(),
             ["clone", url, "", "develop", "--json"]);
         assert_eq!(clone_args(url, None, None).unwrap(), ["clone", url, "--json"]);
+    }
+
+    #[test]
+    fn report_uses_detached_identity_and_unknown_score() {
+        let health: HealthResult = serde_json::from_value(serde_json::json!({
+            "repo":"repo","overall_grade":"?","overall_score":65,"score":null,"worktree_count":1,
+            "summary":{"healthy":0,"warning":1,"critical":0},
+            "issues":[{"severity":"warning","worktree":"(detached)","path":"/fixture/one","message":"Check base"}],
+            "worktrees":[{"branch":"(detached)","path":"/fixture/one","grade":"?","score":0,"issues":[]}]
+        })).unwrap();
+        let report = format_health_report(&health, "repo");
+        assert!(!report.contains("65%"));
+        assert!(report.contains("/fixture/one"));
+        assert!(!report.contains("| ? | 0 |"));
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(json["worktrees"][0]["path"], "/fixture/one");
+        assert_eq!(json["issues"][0]["path"], "/fixture/one");
+        assert!(json.get("score").unwrap().is_null());
     }
 
     #[test]

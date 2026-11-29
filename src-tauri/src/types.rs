@@ -338,6 +338,8 @@ pub struct BranchesResult {
 /// Issue found during health check
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthIssue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Severity: warning or critical (H15: now a proper enum)
     pub severity: Severity,
     /// Worktree branch name
@@ -349,6 +351,8 @@ pub struct HealthIssue {
 /// Per-worktree health details
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Branch name
     pub branch: String,
     /// Health grade (A, B, C, D, F) (H15: now a proper enum)
@@ -379,6 +383,7 @@ pub struct HealthResult {
     pub overall_grade: HealthGrade,
     /// Overall score (0-100)
     pub overall_score: u32,
+    pub score: Option<u32>,
     /// Number of worktrees
     pub worktree_count: u32,
     /// Summary counts
