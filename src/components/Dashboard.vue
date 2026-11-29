@@ -317,28 +317,26 @@ watch(focusedBranch, (branch) => {
   }
 })
 
-// Drag-and-drop handlers for repository registration
-async function handleDragOver(e: DragEvent) {
-  e.preventDefault()
-  isDragOver.value = true
-}
-function handleDragLeave() {
-  isDragOver.value = false
-}
-async function handleDrop(e: DragEvent) {
-  e.preventDefault()
-  isDragOver.value = false
-
-  const files = e.dataTransfer?.files
-  if (!files || files.length === 0) return
-
-  // Get the dropped path from the file
-  const droppedPath = (files[0] as any).path as string | undefined
-  if (!droppedPath) {
-    toast.error('Could not read the dropped folder path')
-    return
+let unlistenDrop: UnlistenFn | undefined
+let disposed = false
+onMounted(async () => {
+  try {
+    const stop = await getCurrentWindow().onDragDropEvent(({ payload }) => {
+      isDragOver.value = payload.type === 'enter' || payload.type === 'over'
+      if (payload.type === 'drop' && payload.paths[0]) return registerDroppedRepository(payload.paths[0])
+    })
+    if (disposed) stop()
+    else unlistenDrop = stop
+  } catch (e) {
+    console.error('Could not listen for dropped folders', e)
   }
+})
+onUnmounted(() => {
+  disposed = true
+  unlistenDrop?.()
+})
 
+async function registerDroppedRepository(droppedPath: string) {
   try {
     const wtApi = useWt()
     await wtApi.registerRepository(droppedPath)
@@ -1047,10 +1045,7 @@ async function handleTitlebarDrag(e: MouseEvent) {
 </script>
 
 <template>
-  <div class="h-screen flex flex-col bg-surface-base text-text-primary overflow-hidden"
-    @dragover.prevent="handleDragOver"
-    @dragleave="handleDragLeave"
-    @drop.prevent="handleDrop">
+  <div class="h-screen flex flex-col bg-surface-base text-text-primary overflow-hidden">
     <!-- Draggable title bar region for window movement (overlay titlebar mode) -->
     <div class="titlebar-drag-region" @mousedown.left="handleTitlebarDrag" />
 

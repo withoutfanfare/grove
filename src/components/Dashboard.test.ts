@@ -10,7 +10,7 @@ import { useToast } from '@/composables/useToast'
 import pr5 from '../../src-tauri/tests/fixtures/cli-pr5.json'
 import { useWorktreeStore } from '@/stores'
 import { useRepos } from '@/composables/useRepos'
-import { mockTauriInvoke, mockTauriListen, resetTauriMocks } from '@/test/setup'
+import { mockDragDrop, mockTauriInvoke, mockTauriListen, resetTauriMocks } from '@/test/setup'
 
 type ListenCallback = (event: { payload: unknown }) => void
 
@@ -65,6 +65,19 @@ describe('Dashboard global quick-switch listener', () => {
     )
     expect(registered).toBe(true)
     wrapper.unmount()
+  })
+
+  it('registers the path from a native drop and releases the listener', async () => {
+    const unlisten = vi.fn()
+    mockDragDrop.mockResolvedValueOnce(unlisten)
+    mockTauriInvoke.mockResolvedValue([])
+    const wrapper = mountDashboard()
+    await flushPromises()
+    expect(mockDragDrop).toHaveBeenCalled()
+    await mockDragDrop.mock.lastCall![0]({ payload: { type: 'drop', paths: ['/fixtures/my repo'] } })
+    expect(mockTauriInvoke).toHaveBeenCalledWith('register_repository', { path: '/fixtures/my repo' })
+    wrapper.unmount()
+    expect(unlisten).toHaveBeenCalledOnce()
   })
 
   it('opens the command palette when the quick-switch event fires', async () => {
