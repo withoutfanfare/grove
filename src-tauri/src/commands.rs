@@ -1968,8 +1968,8 @@ pub async fn register_repository(
 /// Call this after worktree changes (add/remove/pull) to update the menu.
 /// Callable from frontend as: invoke('refresh_tray_menu')
 #[command]
-pub fn refresh_tray_menu(app: tauri::AppHandle) {
-    crate::tray::refresh_tray_menu(&app);
+pub async fn refresh_tray_menu(app: tauri::AppHandle) -> Result<(), WtError> {
+    crate::tray::refresh_tray_menu(&app).await.map_err(|e| WtError::new("TRAY_ERROR", e.to_string()))
 }
 
 // ============================================================================
@@ -2120,6 +2120,14 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tray_refresh_dispatches_sidecar_work_off_the_event_thread() {
+        fn needs_future<F: std::future::Future>(_: fn(tauri::AppHandle) -> F) {}
+        needs_future(super::refresh_tray_menu);
+        fn needs_worker(_: fn(&tauri::AppHandle) -> tauri::async_runtime::JoinHandle<()>) {}
+        needs_worker(crate::tray::refresh_tray_menu);
+    }
+
     use super::*;
 
     #[test]

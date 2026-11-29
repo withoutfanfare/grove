@@ -82,10 +82,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Populate the real menu in the background so startup never waits on it
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_tray_menu(&app_handle);
-    });
+    drop(refresh_tray_menu(app));
 
     log::info!("System tray set up successfully");
 
@@ -108,11 +105,7 @@ fn build_placeholder_menu(app: &AppHandle) -> Result<Menu<Wry>, Box<dyn std::err
 fn build_tray_menu(app: &AppHandle) -> Result<Menu<Wry>, Box<dyn std::error::Error>> {
     let mut menu_builder = MenuBuilder::new(app);
 
-    // Fetch repositories on a blocking thread to avoid nested runtime panic
-    let app_clone = app.clone();
-    let repos_result = std::thread::spawn(move || wt::get_repositories(&app_clone))
-        .join()
-        .map_err(|_| "Failed to fetch repositories on background thread")?;
+    let repos_result = wt::get_repositories(app);
 
     // Try to fetch repositories and their worktrees
     if let Ok(repos) = repos_result {
@@ -260,7 +253,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             app.exit(0);
         }
         "refresh" => {
-            refresh_tray_menu(app);
+            drop(refresh_tray_menu(app));
         }
         _ if id.starts_with("wt:") => {
             // Worktree selection: "wt:repo_name:branch_name"
@@ -343,7 +336,12 @@ pub fn setup_window_close_handler(app: &AppHandle) {
 // ============================================================================
 
 /// Refresh the tray menu with current worktree data.
-pub fn refresh_tray_menu(app: &AppHandle) {
+pub fn refresh_tray_menu(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || rebuild_tray_menu(&app))
+}
+
+fn rebuild_tray_menu(app: &AppHandle) {
     let tray_id = match TRAY_ID.lock() {
         Ok(guard) => guard.clone(),
         Err(e) => e.into_inner().clone(),
