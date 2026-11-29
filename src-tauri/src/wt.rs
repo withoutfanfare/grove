@@ -2327,13 +2327,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_wt_available() {
-        // This will pass if wt is installed, fail if not
-        // Just ensure it doesn't panic
-        // Requires AppHandle - tested via integration tests
-    }
-
-    #[test]
     fn cli_pr4_output_contract() {
         // Captured from main at 7538a34 using isolated local Git repositories.
         let fixtures: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/cli-pr4.json")).unwrap();

@@ -2250,12 +2250,6 @@ mod tests {
     }
 
     #[test]
-    fn test_check_wt_available_does_not_panic() {
-        // Just ensure the function doesn't panic
-        // Requires AppHandle - tested via integration tests
-    }
-
-    #[test]
     fn test_validate_url_valid() {
         assert!(validate_url("https://example.com").is_ok());
         assert!(validate_url("http://localhost:8080").is_ok());
