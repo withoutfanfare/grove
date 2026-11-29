@@ -242,12 +242,29 @@ fn is_cli_editor(editor: &str) -> bool {
     matches!(editor, "vim" | "nvim")
 }
 
+fn launch_application(command: &mut Command) -> Result<(), WtError> {
+    let status = command.status().map_err(|e| WtError::new("OPEN_FAILED", e.to_string()))?;
+    if !status.success() {
+        return Err(WtError::new("OPEN_FAILED", format!("{} exited with {status}", command.get_program().to_string_lossy())));
+    }
+    Ok(())
+}
+
 /// Open a path in the configured code editor
 ///
 /// Validates the path before opening to prevent path traversal attacks.
 /// Callable from frontend as: invoke('open_in_editor', { path, editor, customEditorPath })
 #[command]
-pub fn open_in_editor(
+pub async fn open_in_editor(
+    path: String,
+    editor: Option<String>,
+    custom_editor_path: Option<String>,
+) -> Result<(), WtError> {
+    spawn_blocking(move || open_in_editor_blocking(path, editor, custom_editor_path)).await
+        .map_err(|e| WtError::spawn_error(e.to_string()))?
+}
+
+fn open_in_editor_blocking(
     path: String,
     editor: Option<String>,
     custom_editor_path: Option<String>,
@@ -287,17 +304,7 @@ pub fn open_in_editor(
         // Handle custom editor path
         if editor_choice == "custom" {
             if let Some(custom_path) = custom_editor_path {
-                Command::new("open")
-                    .args(["-a", &custom_path])
-                    .arg(&validated_path)
-                    .status()
-                    .map_err(|e| {
-                        WtError::new(
-                            "OPEN_FAILED",
-                            format!("Failed to open custom editor: {}", e),
-                        )
-                    })?;
-                return Ok(());
+                return launch_application(Command::new("open").args(["-a", &custom_path]).arg(&validated_path));
             }
         }
 
@@ -314,13 +321,7 @@ pub fn open_in_editor(
             }
         }
 
-        // Fall back to system default
-        Command::new("open")
-            .arg(&validated_path)
-            .status()
-            .map_err(|e| WtError::new("OPEN_FAILED", format!("Failed to open in editor: {}", e)))?;
-
-        Ok(())
+        launch_application(Command::new("open").arg(&validated_path))
     }
 
     #[cfg(target_os = "windows")]
@@ -415,19 +416,19 @@ fn get_terminal_applescript(terminal: &str, path: &std::path::Path) -> String {
 /// Validates the path before opening to prevent path traversal attacks.
 /// Callable from frontend as: invoke('open_in_terminal', { path, terminal })
 #[command]
-pub fn open_in_terminal(path: String, terminal: Option<String>) -> Result<(), WtError> {
+pub async fn open_in_terminal(path: String, terminal: Option<String>) -> Result<(), WtError> {
+    spawn_blocking(move || open_in_terminal_blocking(path, terminal)).await
+        .map_err(|e| WtError::spawn_error(e.to_string()))?
+}
+
+fn open_in_terminal_blocking(path: String, terminal: Option<String>) -> Result<(), WtError> {
     let validated_path = validate_path(&path)?;
     let terminal_choice = terminal.unwrap_or_else(|| "terminal".to_string());
 
     #[cfg(target_os = "macos")]
     {
         let script = get_terminal_applescript(&terminal_choice, &validated_path);
-        Command::new("osascript")
-            .args(["-e", &script])
-            .status()
-            .map_err(|e| WtError::new("OPEN_FAILED", format!("Failed to open terminal: {}", e)))?;
-
-        Ok(())
+        launch_application(Command::new("osascript").args(["-e", &script]))
     }
 
     #[cfg(target_os = "windows")]
@@ -505,7 +506,16 @@ fn get_git_client_app(client: &str) -> &'static str {
 /// Validates the path before opening to prevent path traversal attacks.
 /// Callable from frontend as: invoke('open_in_git_client', { path, gitClient, customGitClientPath })
 #[command]
-pub fn open_in_git_client(
+pub async fn open_in_git_client(
+    path: String,
+    git_client: Option<String>,
+    custom_git_client_path: Option<String>,
+) -> Result<(), WtError> {
+    spawn_blocking(move || open_in_git_client_blocking(path, git_client, custom_git_client_path)).await
+        .map_err(|e| WtError::spawn_error(e.to_string()))?
+}
+
+fn open_in_git_client_blocking(
     path: String,
     git_client: Option<String>,
     custom_git_client_path: Option<String>,
@@ -525,17 +535,7 @@ pub fn open_in_git_client(
         // Handle custom Git client path
         if client_choice == "custom" {
             if let Some(custom_path) = custom_git_client_path {
-                Command::new("open")
-                    .args(["-a", &custom_path])
-                    .arg(&validated_path)
-                    .status()
-                    .map_err(|e| {
-                        WtError::new(
-                            "OPEN_FAILED",
-                            format!("Failed to open custom Git client: {}", e),
-                        )
-                    })?;
-                return Ok(());
+                return launch_application(Command::new("open").args(["-a", &custom_path]).arg(&validated_path));
             } else {
                 return Err(WtError::new(
                     "NO_CUSTOM_PATH",
@@ -2154,6 +2154,13 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launchers_relay_nonzero_exit_status() {
+        let err = launch_application(&mut Command::new("/usr/bin/false")).unwrap_err();
+        assert_eq!(err.code, "OPEN_FAILED");
+        assert!(launch_application(&mut Command::new("/usr/bin/true")).is_ok());
+    }
+
     #[test]
     fn popup_actions_only_consume_the_current_menu_once() {
         let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:"/fixture/topic".into(), url:None });
