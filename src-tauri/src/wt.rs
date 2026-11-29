@@ -1428,7 +1428,20 @@ pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
 /// for each one. Supports cancellation via per-operation cancellation tokens.
 /// Persists operation state to disk for resume capability.
 /// Returns aggregated results matching `PullAllResult` structure.
-pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle, operation_id: &str) -> WtResult<PullAllResult> {
+fn confirm_pull_targets(actual: &[String], expected: Option<&[String]>) -> WtResult<()> {
+    if let Some(expected) = expected {
+        let mut actual: Vec<_> = actual.iter().collect();
+        let mut expected: Vec<_> = expected.iter().collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        if actual != expected {
+            return Err(WtError::new("TARGETS_CHANGED", "The worktree list changed. Refresh and confirm the pull again."));
+        }
+    }
+    Ok(())
+}
+
+pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle, operation_id: &str, expected: Option<&[String]>) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
 
     // Create a cancellation token for this specific operation
@@ -1436,6 +1449,8 @@ pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle
 
     // Get list of worktrees to know total count
     let worktrees = get_worktrees(app, repo_name)?;
+    let branch_names: Vec<String> = worktrees.iter().map(pull_target_label).collect();
+    confirm_pull_targets(&branch_names, expected)?;
     let total = worktrees.len() as u32;
 
     if total == 0 {
@@ -1453,7 +1468,6 @@ pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle
     }
 
     // Create operation state for persistence
-    let branch_names: Vec<String> = worktrees.iter().map(pull_target_label).collect();
     let mut op_state = OperationState::new(
         PersistentOperationType::PullAll,
         repo_name,
@@ -2422,6 +2436,14 @@ pub fn register_repo(app: &tauri::AppHandle, path: &std::path::Path) -> WtResult
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pull_confirmation_rejects_changed_targets() {
+        let confirmed = vec!["one".into(), "two".into()];
+        assert!(confirm_pull_targets(&["one".into(), "other".into()], Some(&confirmed)).is_err());
+        assert!(confirm_pull_targets(&["two".into(), "one".into()], Some(&confirmed)).is_ok());
+        assert!(confirm_pull_targets(&[], Some(&confirmed)).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -2976,7 +2998,7 @@ pub fn remove_selected_with_progress(app: &tauri::AppHandle,
     drop_db: bool,
     skip_backup: bool) -> WtResult<RemoveSelectedResult> { remove_selected_with_progress_identified(app, repo_name, branches, delete_branch, drop_db, skip_backup, &Uuid::new_v4().to_string()) }
 
-pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResult<PullAllResult> { pull_all_with_progress_identified(repo_name, app, &Uuid::new_v4().to_string()) }
+pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResult<PullAllResult> { pull_all_with_progress_identified(repo_name, app, &Uuid::new_v4().to_string(), None) }
 
 pub fn prune_with_progress(repo_name: &str,
     force: bool,

@@ -1009,10 +1009,11 @@ pub async fn prune_repo(
 #[command(rename_all = "camelCase")]
 pub async fn pull_all_worktrees(
     repo_name: String,
+    expected_targets: Option<Vec<String>>,
     operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<PullAllResult, WtError> {
-    spawn_blocking(move || wt::pull_all_with_progress_identified(&repo_name, &app, &operation_id))
+    spawn_blocking(move || wt::pull_all_with_progress_identified(&repo_name, &app, &operation_id, expected_targets.as_deref()))
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
