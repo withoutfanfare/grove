@@ -2199,6 +2199,27 @@ fn registration_result(output: &str) -> WtResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn prepared_sidecar_can_register_a_repository_for_the_desktop() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let fixture = root.join("example.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare"]).arg(&fixture)
+            .env("HOME", root).status().unwrap().success());
+        let cli = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("binaries/grove-{}", env!("GROVE_BUILD_TARGET")));
+        let result = std::process::Command::new(cli)
+            .arg("register").arg(&fixture).arg("--json")
+            .env("HOME", root).env("HERD_ROOT", root.join("registered"))
+            .env("GROVE_CONFIG", "/dev/null")
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        registration_result(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+        assert!(root.join("registered/example.git/HEAD").is_file());
+    }
+
     #[test]
     fn legacy_graded_health_keeps_its_known_score() {
         let result = parse_health(r#"{"repo":"sample","overall_grade":"B","overall_score":85,"worktree_count":0,"summary":{"healthy":0,"warning":0,"critical":0},"worktrees":[],"issues":[]}"#).unwrap();
