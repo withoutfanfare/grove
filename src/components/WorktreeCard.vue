@@ -329,13 +329,13 @@ async function handleOpenAll() {
       'card-expanded': isDetailsExpanded
     }">
     <!-- Main content row (click to toggle details) -->
-    <div class="px-3.5 py-3 flex items-center gap-3 cursor-pointer" role="button" tabindex="0"
-      @click="handleSelect" @keydown.enter.prevent="handleSelect" @keydown.space.prevent="handleSelect">
+    <div class="px-3.5 py-3 flex items-center gap-3 cursor-pointer" @click="handleSelect">
       <!-- Selection checkbox (hover-revealed, persistent once selecting) -->
       <button
         type="button"
         role="checkbox"
         data-testid="wt-select"
+        :aria-label="`${isSelected ? 'Deselect' : 'Select'} ${branchName}`"
         :aria-checked="isSelected"
         :disabled="!isSelectable"
         :title="unselectableReason || (isSelected ? 'Deselect' : 'Select')"
@@ -355,8 +355,11 @@ async function handleOpenAll() {
       <div class="flex-1 min-w-0">
         <!-- Branch name and metadata -->
         <div class="flex items-center gap-2">
-          <h3 class="text-text-primary text-[13px] font-semibold truncate tracking-tight" :title="branchName">
-            {{ branchName }}
+          <h3 class="truncate">
+            <button type="button" :aria-expanded="isDetailsExpanded" :title="branchName"
+              class="block truncate max-w-full text-text-primary text-[13px] font-semibold tracking-tight" @click.stop="handleSelect">
+              {{ branchName }}
+            </button>
           </h3>
 
           <!-- SHA -->
@@ -426,7 +429,7 @@ async function handleOpenAll() {
           <SBadge v-if="isStaleWorktree && !worktree.stale"
             variant="warning"
             class="!border-transparent gap-1 compact-badge"
-            :title="`Folder last modified more than ${settingsStore.settings.staleThresholdDays ?? 14} days ago (file-system time, not when it was last opened). Not a reason to remove it.`">
+            :title="`Worktree last modified more than ${settingsStore.settings.staleThresholdDays ?? 14} days ago (includes tracked and non-ignored files). Not a reason to remove it.`">
             Idle folder
           </SBadge>
 
@@ -453,7 +456,7 @@ async function handleOpenAll() {
 
           <!-- Phase 2: Age display -->
           <span v-if="worktree.lastAccessed" class="text-text-muted text-[11px] flex-shrink-0"
-            :title="`Folder last modified: ${ageDisplay.full}`">
+            :title="`Worktree last modified: ${ageDisplay.full}`">
             {{ ageDisplay.short }}
           </span>
         </div>
@@ -639,7 +642,8 @@ async function handleOpenAll() {
 }
 
 /* `.card` is this component's root; reveal on hover */
-.card:hover .wt-select-checkbox {
+.card:hover .wt-select-checkbox,
+.wt-select-checkbox:focus-visible {
   opacity: 1;
 }
 

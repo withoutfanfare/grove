@@ -8,7 +8,7 @@
  * Phase 4: Added Clone button and repository actions menu.
  * Phase 5: Enhanced three-dot menu with Edit Config, Manage Hooks, Refresh.
  */
-import { computed, ref, onMounted, watch } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useWorktreeStore } from '../stores'
 import { useRepos, useWorktrees, useRecent, useKeyboardShortcuts, useShortcutTooltip, useSearch, useToast, useWt } from '../composables'

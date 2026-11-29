@@ -169,7 +169,7 @@ const comparisonFacts = computed(() => {
   const remoteError = worktreeStore.remoteFetchErrors[props.repoName]
   if (remoteError) facts.push({ label: 'Latest fetch failed', value: remoteError })
   if (w.checked_at) facts.push({ label: 'Checked', value: `${formatRelativeTime(w.checked_at).full} (local Git; remote refs as of the last fetch)` })
-  if (w.lastAccessed) facts.push({ label: 'Folder last modified', value: `${formatRelativeTime(w.lastAccessed).full} (file-system time, not when it was last opened)` })
+  if (w.lastAccessed) facts.push({ label: 'Worktree last modified', value: `${formatRelativeTime(w.lastAccessed).full} (includes tracked and non-ignored files)` })
   return facts
 })
 

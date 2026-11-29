@@ -38,7 +38,7 @@ export function useWorktreeFilters() {
    */
   const sortOptions: { value: WorktreeSort; label: string }[] = [
     { value: 'name', label: 'Name' },
-    { value: 'last-accessed', label: 'Folder last modified' },
+    { value: 'last-accessed', label: 'Worktree last modified' },
     { value: 'branch-age', label: 'Branch age' },
   ]
 

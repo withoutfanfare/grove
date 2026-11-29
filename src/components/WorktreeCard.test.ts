@@ -146,7 +146,7 @@ describe('WorktreeCard selection', () => {
     const wrapper = mountCard()
     await flushPromises()
 
-    const contentRow = wrapper.find('[role="button"]')
+    const contentRow = wrapper.find('button[aria-expanded]')
     expect(contentRow.exists()).toBe(true)
 
     await contentRow.trigger('click')
@@ -182,7 +182,9 @@ describe('WorktreeCard selection checkbox', () => {
 
   it('renders a selection checkbox', () => {
     const wrapper = mountSelectable()
-    expect(wrapper.find('[data-testid="wt-select"]').exists()).toBe(true)
+    const checkbox = wrapper.get('[data-testid="wt-select"]')
+    expect(checkbox.element.parentElement?.closest('[role="button"], button')).toBeNull()
+    expect(checkbox.attributes('aria-label')).toContain('feature/x')
   })
 
   it('emits toggle-select with the path and shift flag on click', async () => {

@@ -122,8 +122,8 @@ describe('WorktreeDetailsPanel evidence', () => {
     expect(facts).toContain('not a removal safety check')
     expect(facts).toContain('3 commits behind origin/main (stale threshold 50)')
     expect(facts).toContain('remote refs as of the last fetch')
-    expect(facts).toContain('Folder last modified')
-    expect(facts).toContain('not when it was last opened')
+    expect(facts).toContain('Worktree last modified')
+    expect(facts).toContain('tracked and non-ignored files')
   })
 
   it('reports failed merge and behind-base checks as unknown, and unknown sync as unknown', async () => {
