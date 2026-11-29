@@ -144,6 +144,12 @@ pub async fn list_repositories(app: tauri::AppHandle) -> Result<Vec<Repository>,
         })?
 }
 
+fn remember_list(repo: &str, rows: Vec<Worktree>) -> Vec<Worktree> {
+    LISTED_PATHS.lock().unwrap_or_else(|e| e.into_inner())
+        .insert(repo.into(), rows.iter().map(|w| w.path.clone()).collect());
+    rows
+}
+
 lazy_static::lazy_static! {
     static ref LISTED_PATHS: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> = Default::default();
 }
@@ -160,9 +166,7 @@ pub async fn list_worktrees(
 ) -> Result<Vec<Worktree>, WtError> {
     spawn_blocking(move || {
         let rows = wt::get_worktrees(&app, &repo_name)?;
-        LISTED_PATHS.lock().unwrap_or_else(|e| e.into_inner())
-            .insert(repo_name, rows.iter().map(|w| w.path.clone()).collect());
-        Ok(rows)
+        Ok(remember_list(&repo_name, rows))
     })
         .await
         .map_err(|e| WtError {
@@ -181,12 +185,7 @@ pub async fn get_worktree_status(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<Vec<Worktree>, WtError> {
-    spawn_blocking(move || wt::get_worktree_status(&app, &repo_name))
-        .await
-        .map_err(|e| WtError {
-            code: "SPAWN_ERROR".to_string(),
-            message: format!("Failed to spawn background task: {}", e),
-        })?
+    list_worktrees(repo_name, app).await
 }
 
 /// Check if grove CLI is available
@@ -2154,6 +2153,15 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_listing_supplies_watcher_paths() {
+        let repo = "status-list-watcher-fixture";
+        let row: Worktree = serde_json::from_value(serde_json::json!({"branch":"main","path":"/fixture/main","sha":"abcd","dirty":false})).unwrap();
+        remember_list(repo, vec![row]);
+        let known = LISTED_PATHS.lock().unwrap().remove(repo);
+        assert_eq!(watch_paths(known, None, || Err(WtError::new("DUPLICATE_LS", "Repeated query"))).unwrap(), vec!["/fixture/main"]);
+    }
+
     #[test]
     fn launchers_relay_nonzero_exit_status() {
         let err = launch_application(&mut Command::new("/usr/bin/false")).unwrap_err();

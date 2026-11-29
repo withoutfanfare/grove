@@ -656,14 +656,6 @@ pub fn get_worktrees(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Vec<Wo
     extract_json_array(&output)
 }
 
-/// Get status of worktrees in a repository
-///
-/// Note: This runs `grove ls <repo> --json` as status is provided in the ls output.
-pub fn get_worktree_status(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Vec<Worktree>> {
-    // Status information is included in ls --json output
-    get_worktrees(app, repo_name)
-}
-
 /// Check if the grove CLI is available
 ///
 /// Uses Tauri's sidecar API to check if the bundled grove binary is accessible.
