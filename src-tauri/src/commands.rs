@@ -144,6 +144,10 @@ pub async fn list_repositories(app: tauri::AppHandle) -> Result<Vec<Repository>,
         })?
 }
 
+lazy_static::lazy_static! {
+    static ref LISTED_PATHS: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> = Default::default();
+}
+
 /// List worktrees for a given repository
 ///
 /// Returns detailed information about each worktree including branch, status, and health.
@@ -154,7 +158,12 @@ pub async fn list_worktrees(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<Vec<Worktree>, WtError> {
-    spawn_blocking(move || wt::get_worktrees(&app, &repo_name))
+    spawn_blocking(move || {
+        let rows = wt::get_worktrees(&app, &repo_name)?;
+        LISTED_PATHS.lock().unwrap_or_else(|e| e.into_inner())
+            .insert(repo_name, rows.iter().map(|w| w.path.clone()).collect());
+        Ok(rows)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1386,17 +1395,26 @@ pub async fn fetch_pr_branch(
 // File System Watching
 // ============================================================================
 
+fn watch_paths(known: Option<Vec<String>>, requested: Option<&[String]>, list: impl FnOnce() -> Result<Vec<String>, WtError>) -> Result<Vec<String>, WtError> {
+    if let Some(known) = known {
+        if requested.is_none_or(|paths| paths == known) { return Ok(known); }
+    }
+    list()
+}
+
 /// Start watching a repository's worktrees for changes.
 ///
 /// Watches git directories for changes and emits `worktree_changed` events.
 /// Callable from frontend as: invoke('start_watching', { repoName })
 #[command]
-pub async fn start_watching(repo_name: String, app: tauri::AppHandle) -> Result<(), WtError> {
-    // Get worktree paths for this repo
-    let worktrees = wt::get_worktrees(&app, &repo_name)?;
-    let paths: Vec<String> = worktrees.iter().map(|w| w.path.clone()).collect();
-
-    crate::watcher::start_watching(&repo_name, paths, app)
+pub async fn start_watching(repo_name: String, paths: Option<Vec<String>>, app: tauri::AppHandle) -> Result<(), WtError> {
+    spawn_blocking(move || {
+        let known = LISTED_PATHS.lock().unwrap_or_else(|e| e.into_inner()).get(&repo_name).cloned();
+        let paths = watch_paths(known, paths.as_deref(), || {
+            Ok(wt::get_worktrees(&app, &repo_name)?.into_iter().map(|w| w.path).collect())
+        })?;
+        crate::watcher::start_watching(&repo_name, paths, app)
+    }).await.map_err(|e| WtError::spawn_error(e.to_string()))?
 }
 
 /// Stop watching a repository.
@@ -2127,6 +2145,14 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watcher_reuses_the_confirmed_listing() {
+        let known = vec!["/fixture/one".to_string()];
+        let confirmed = Some(known.as_slice());
+        assert_eq!(watch_paths(Some(known.clone()), confirmed, || Err(WtError::new("DUPLICATE_LS", "Unexpected query"))).unwrap(), known);
+        assert_eq!(watch_paths(None, Some(&["/unverified".into()]), || Ok(known.clone())).unwrap(), known);
+    }
+
     #[test]
     fn pr_lookup_finds_an_executable_in_gui_search_paths() {
         use std::os::unix::fs::PermissionsExt;
