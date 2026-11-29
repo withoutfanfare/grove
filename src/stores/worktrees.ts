@@ -32,6 +32,7 @@ export const useWorktreeStore = defineStore('worktrees', () => {
   const remoteFetchedAt = ref<Record<string, number>>({});
   const remoteFetchErrors = ref<Record<string, string>>({});
   const refreshFailedAt = ref<Record<string, number>>({});
+  const cacheGeneration = ref(0);
   const removalGenerations = ref<Record<string, number>>({});
   // Multi-selection: set of selected worktree paths (per-repo, cleared on switch)
   const selectedPaths = ref<Set<string>>(new Set());
@@ -261,6 +262,7 @@ export const useWorktreeStore = defineStore('worktrees', () => {
   }
 
   function reset() {
+    cacheGeneration.value++;
     worktreeCache.value = {};
     loadedRepos.value.clear();
     removalGenerations.value = {};
@@ -293,6 +295,7 @@ export const useWorktreeStore = defineStore('worktrees', () => {
     remoteFetchedAt,
     remoteFetchErrors,
     refreshFailedAt,
+    cacheGeneration,
     removalGenerations,
     recentWorktrees,
     loading,

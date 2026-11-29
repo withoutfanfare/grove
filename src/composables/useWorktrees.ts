@@ -155,7 +155,7 @@ export function useWorktrees() {
     }
     const run = doFetchWorktrees(repoName, opts).finally(() => {
       inFlightFetches.delete(repoName);
-      if (rerunRequested.delete(repoName)) {
+      if (rerunRequested.delete(repoName) && store.repositories.some(repo => repo.name === repoName)) {
         // Silent: the shared run has just painted a list; this correction
         // must update it in place, never flash skeletons over it.
         void fetchWorktreesInternal(repoName, { silent: true });
@@ -169,6 +169,8 @@ export function useWorktrees() {
     // Generate a unique fetch ID for this request
     const fetchId = ++globalFetchId;
     expectedFetchId.set(repoName, fetchId);
+    const generation = store.cacheGeneration;
+    const current = () => expectedFetchId.get(repoName) === fetchId && store.cacheGeneration === generation;
 
     // Silent revalidation keeps the cached list painted (no skeleton); only the
     // visible (non-silent) path toggles the loading state.
@@ -186,7 +188,7 @@ export function useWorktrees() {
 
         // C2 Fix: Validate fetch ID before updating store
         // If the expected fetch ID for this repo has changed, a newer request superseded this one
-        if (expectedFetchId.get(repoName) !== fetchId) {
+        if (!current()) {
           console.debug(`[useWorktrees] Stale fetch response for ${repoName}, discarding (fetchId: ${fetchId}, expected: ${expectedFetchId.get(repoName)})`);
           return;
         }
@@ -194,7 +196,7 @@ export function useWorktrees() {
         store.setWorktrees(worktrees, repoName);
         store.observedAt[repoName] = Date.now();
       } catch (error) {
-        if (expectedFetchId.get(repoName) === fetchId) {
+        if (current()) {
           store.refreshErrors[repoName] = wt.toWtError(error).message;
           store.refreshFailedAt[repoName] = Date.now();
         }
@@ -202,7 +204,7 @@ export function useWorktrees() {
         // Silent revalidation must never surface an error banner over the
         // usable cached list (plan item 4 risk note) — a transient background
         // fetch failure keeps the cached rows, with a freshness warning in the toolbar.
-        if (!opts?.silent && expectedFetchId.get(repoName) === fetchId && store.selectedRepoName === repoName) {
+        if (!opts?.silent && current() && store.selectedRepoName === repoName) {
           const wtError = wt.toWtError(error);
           store.setError({
             code: 'FETCH_FAILED',

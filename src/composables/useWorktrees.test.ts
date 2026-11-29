@@ -118,6 +118,20 @@ describe('useWorktrees', () => {
     expect(store.worktrees).toEqual([])
   })
 
+  it('does not repopulate a reset cache from an earlier listing', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'reset', worktrees: 1 }])
+    store.selectRepository('reset')
+    let release!: () => void
+    mockTauriInvoke.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve([]) }))
+    const listing = useWorktrees().fetchWorktrees()
+    store.reset()
+    release()
+    await listing
+    expect(store.isRepoLoaded('reset')).toBe(false)
+    expect(store.observedAt).toEqual({})
+  })
+
   it('keeps a visible fetch loading after a concurrent failed removal', async () => {
     const store = useWorktreeStore()
     store.setRepositories([{ name: 'load', worktrees: 1 }])
