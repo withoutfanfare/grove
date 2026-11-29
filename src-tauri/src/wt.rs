@@ -987,9 +987,14 @@ pub fn get_branches(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Branche
 pub fn get_health(app: &tauri::AppHandle, repo_name: &str) -> WtResult<HealthResult> {
     validate_repo_name(repo_name)?;
     let output = execute_wt(app, &["health", repo_name, "--json"])?;
+    parse_health(&output)
+}
 
-    // H1: Use robust JSON extraction to handle debug output mixed with JSON
-    extract_json_object(&output)
+fn parse_health(output: &str) -> WtResult<HealthResult> {
+    let mut health: HealthResult = extract_json_object(output)?;
+    health.score = (health.overall_grade != crate::types::HealthGrade::Unknown)
+        .then(|| health.score.unwrap_or(health.overall_score));
+    Ok(health)
 }
 
 /// Get service status for all registered apps
@@ -2194,6 +2199,12 @@ fn registration_result(output: &str) -> WtResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_graded_health_keeps_its_known_score() {
+        let result = parse_health(r#"{"repo":"sample","overall_grade":"B","overall_score":85,"worktree_count":0,"summary":{"healthy":0,"warning":0,"critical":0},"worktrees":[],"issues":[]}"#).unwrap();
+        assert_eq!(result.score, Some(85));
+    }
+
     #[test]
     fn registration_requires_a_successful_cli_receipt() {
         assert!(registration_result(r#"{"success":true,"repo":"fixture","path":"/fixture"}"#).is_ok());
