@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tauri::Emitter;
@@ -53,14 +52,9 @@ struct CliError {
 // Constants (M4)
 // ============================================================================
 
-/// Default number of threads for parallel operations like pull-all.
-///
-/// Uses the system's available parallelism (CPU cores) capped at 8 to balance
-/// performance against resource usage and git lock contention.
-fn default_thread_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4)
+// Each pull updates remote-tracking refs in the same bare repository.
+fn map_pull_targets<T, R>(items: &[T], pull: impl FnMut((usize, &T)) -> R) -> Vec<R> {
+    items.iter().enumerate().map(pull).collect()
 }
 
 /// Maximum allowed count for recent worktrees query.
@@ -385,7 +379,7 @@ pub(crate) fn validate_repo_name(name: &str) -> WtResult<()> {
 /// Commands are wrapped in a 5-minute timeout via `tokio::time::timeout`.
 /// This prevents indefinite hangs for long-running CLI operations.
 /// Users can still cancel multi-item operations from the frontend, which
-/// signals the operation token checked between parallel items.
+/// signals the operation token checked between items.
 ///
 /// For operations requiring real-time progress, use the `*_with_progress` variants
 /// which emit events as work completes rather than buffering results.
@@ -1167,9 +1161,9 @@ fn emit_progress(
     }
 }
 
-/// Pull selected worktrees with progress events (parallel execution)
+/// Pull selected worktrees with progress events
 ///
-/// Pulls only the specified worktrees in parallel (up to 4 concurrent) and emits
+/// Pulls only the specified worktrees in order and emits
 /// progress events for each one. Supports cancellation via per-operation cancellation
 /// tokens. Used for retry functionality where only failed items need to be re-pulled.
 /// Returns aggregated results matching `PullAllResult` structure.
@@ -1213,95 +1207,74 @@ pub fn pull_selected_with_progress_identified(repo_name: &str,
         );
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(default_thread_count())
-        .build()
-        .map_err(|e| {
-            eprintln!("[wt] Failed to create thread pool: {}", e);
-            WtError::new(
-                "THREAD_POOL_ERROR",
-                format!("Failed to create thread pool: {}", e),
-            )
-        })?;
 
-    // Clone values for parallel closure
-    let cancel_token_ref = cancel_token.clone();
-    let repo_name_owned = repo_name.to_string();
+    let results: Vec<PullAllWorktree> = map_pull_targets(&branches, |(i, branch)| {
+        let current = (i + 1) as u32;
 
-    // Execute pulls in parallel
-    let results: Vec<PullAllWorktree> = pool.install(|| {
-        branches
-            .par_iter()
-            .enumerate()
-            .map(|(i, branch)| {
-                let current = (i + 1) as u32;
+        // Check for cancellation before starting
+        if cancel_token.is_cancelled() {
+            emit_progress(
+                app,
+                "pull_all",
+                current,
+                total,
+                branch,
+                "skipped",
+                Some("cancelled".to_string()),
+            );
+            return PullAllWorktree {
+                branch: branch.clone(),
+                success: false,
+                already_up_to_date: false,
+                commits_pulled: 0,
+                message: "Operation cancelled".to_string(),
+            };
+        }
 
-                // Check for cancellation before starting
-                if cancel_token_ref.is_cancelled() {
-                    emit_progress(
-                        app,
-                        "pull_all",
-                        current,
-                        total,
-                        branch,
-                        "skipped",
-                        Some("cancelled".to_string()),
-                    );
-                    return PullAllWorktree {
-                        branch: branch.clone(),
-                        success: false,
-                        already_up_to_date: false,
-                        commits_pulled: 0,
-                        message: "Operation cancelled".to_string(),
-                    };
+        // Emit "in_progress" event
+        emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+
+        // Execute individual pull
+        let result = pull_worktree(app, repo_name, branch).and_then(require_successful_pull);
+
+        match result {
+            Ok(pull_result) => {
+                let details = if pull_result.already_up_to_date {
+                    Some("up to date".to_string())
+                } else {
+                    Some(format!("+{} commits", pull_result.commits_pulled))
+                };
+
+                emit_progress(app, "pull_all", current, total, branch, "success", details);
+
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: true,
+                    already_up_to_date: pull_result.already_up_to_date,
+                    commits_pulled: pull_result.commits_pulled,
+                    message: pull_result.message,
                 }
+            }
+            Err(e) => {
+                emit_progress(
+                    app,
+                    "pull_all",
+                    current,
+                    total,
+                    branch,
+                    "failed",
+                    Some(e.message.clone()),
+                );
 
-                // Emit "in_progress" event
-                emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
-
-                // Execute individual pull
-                let result = pull_worktree(app, &repo_name_owned, branch).and_then(require_successful_pull);
-
-                match result {
-                    Ok(pull_result) => {
-                        let details = if pull_result.already_up_to_date {
-                            Some("up to date".to_string())
-                        } else {
-                            Some(format!("+{} commits", pull_result.commits_pulled))
-                        };
-
-                        emit_progress(app, "pull_all", current, total, branch, "success", details);
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: true,
-                            already_up_to_date: pull_result.already_up_to_date,
-                            commits_pulled: pull_result.commits_pulled,
-                            message: pull_result.message,
-                        }
-                    }
-                    Err(e) => {
-                        emit_progress(
-                            app,
-                            "pull_all",
-                            current,
-                            total,
-                            branch,
-                            "failed",
-                            Some(e.message.clone()),
-                        );
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: false,
-                            already_up_to_date: false,
-                            commits_pulled: 0,
-                            message: e.message,
-                        }
-                    }
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: false,
+                    already_up_to_date: false,
+                    commits_pulled: 0,
+                    message: e.message,
                 }
-            })
-            .collect()
+            }
+        }
     });
 
     // Calculate summary stats
@@ -1445,9 +1418,9 @@ pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
     Ok(summarise_removals(repo_name, items))
 }
 
-/// Pull all worktrees with progress events (parallel execution)
+/// Pull all worktrees with progress events
 ///
-/// Pulls all worktrees in parallel (up to 4 concurrent) and emits progress events
+/// Pulls all worktrees in order and emits progress events
 /// for each one. Supports cancellation via per-operation cancellation tokens.
 /// Persists operation state to disk for resume capability.
 /// Returns aggregated results matching `PullAllResult` structure.
@@ -1500,130 +1473,94 @@ pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle
         );
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(default_thread_count())
-        .build()
-        .map_err(|e| {
-            // M19: Log error before returning for diagnosis
-            eprintln!("[wt] Failed to create thread pool: {}", e);
-            WtError::new(
-                "THREAD_POOL_ERROR",
-                format!("Failed to create thread pool: {}", e),
-            )
-        })?;
 
-    // Clone the cancellation token for use in the parallel closure
-    let cancel_token_ref = cancel_token.clone();
 
-    // Use a mutex to safely update operation state from parallel threads
-    let op_state_mutex = Arc::new(Mutex::new(op_state));
-    let op_state_ref = Arc::clone(&op_state_mutex);
+    let results: Vec<PullAllWorktree> = map_pull_targets(&worktrees, |(i, wt)| {
+        let target = pull_target_label(wt);
+        let branch = &target;
+        let current = (i + 1) as u32;
 
-    // Execute pulls in parallel
-    let results: Vec<PullAllWorktree> = pool.install(|| {
-        worktrees
-            .par_iter()
-            .enumerate()
-            .map(|(i, wt)| {
-                let target = pull_target_label(wt);
-                let branch = &target;
-                let current = (i + 1) as u32;
+        // Check for cancellation before starting (using per-operation token)
+        if cancel_token.is_cancelled() {
+            emit_progress(
+                app,
+                "pull_all",
+                current,
+                total,
+                branch,
+                "skipped",
+                Some("cancelled".to_string()),
+            );
 
-                // Check for cancellation before starting (using per-operation token)
-                if cancel_token_ref.is_cancelled() {
-                    emit_progress(
-                        app,
-                        "pull_all",
-                        current,
-                        total,
-                        branch,
-                        "skipped",
-                        Some("cancelled".to_string()),
-                    );
+            op_state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
+            save_checkpoint(app, &op_state);
 
-                    // H10: Minimise lock hold time — save outside lock
-                    let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                        state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
-                        Some(state.clone())
-                    } else { None };
-                    if let Some(s) = state_snapshot { save_checkpoint(app, &s); }
+            return PullAllWorktree {
+                branch: branch.clone(),
+                success: false,
+                already_up_to_date: false,
+                commits_pulled: 0,
+                message: "Operation cancelled".to_string(),
+            };
+        }
 
-                    return PullAllWorktree {
-                        branch: branch.clone(),
-                        success: false,
-                        already_up_to_date: false,
-                        commits_pulled: 0,
-                        message: "Operation cancelled".to_string(),
-                    };
+        // Emit "in_progress" event before starting this pull
+        emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+
+        // Execute individual pull
+        // Resolve from the record already fetched: a detached target fails here
+        // instead of re-listing the whole repository inside pull_worktree.
+        let result = resolve_pull_branch(std::slice::from_ref(wt), branch)
+            .and_then(|resolved| pull_worktree(app, repo_name, resolved))
+            .and_then(require_successful_pull);
+
+        // L1: Removed unused _order tracking - completion order is not needed
+        // as progress events provide real-time status updates
+
+        match result {
+            Ok(pull_result) => {
+                let details = if pull_result.already_up_to_date {
+                    Some("up to date".to_string())
+                } else {
+                    Some(format!("+{} commits", pull_result.commits_pulled))
+                };
+
+                emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
+
+                op_state.mark_item_success(branch, details);
+                save_checkpoint(app, &op_state);
+
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: true,
+                    already_up_to_date: pull_result.already_up_to_date,
+                    commits_pulled: pull_result.commits_pulled,
+                    message: pull_result.message,
                 }
+            }
+            Err(e) => {
+                emit_progress(
+                    app,
+                    "pull_all",
+                    current,
+                    total,
+                    branch,
+                    "failed",
+                    Some(e.message.clone()),
+                );
 
-                // Emit "in_progress" event before starting this pull
-                emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+                op_state.mark_item_failed(branch, e.message.clone());
+                save_checkpoint(app, &op_state);
 
-                // Execute individual pull
-                // Resolve from the record already fetched: a detached target fails here
-                // instead of re-listing the whole repository inside pull_worktree.
-                let result = resolve_pull_branch(std::slice::from_ref(wt), branch)
-                    .and_then(|resolved| pull_worktree(app, repo_name, resolved))
-                    .and_then(require_successful_pull);
-
-                // L1: Removed unused _order tracking - completion order is not needed
-                // as progress events provide real-time status updates
-
-                match result {
-                    Ok(pull_result) => {
-                        let details = if pull_result.already_up_to_date {
-                            Some("up to date".to_string())
-                        } else {
-                            Some(format!("+{} commits", pull_result.commits_pulled))
-                        };
-
-                        emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
-
-                        // H10: Minimise lock hold time — save outside lock
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_success(branch, details);
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { save_checkpoint(app, &s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: true,
-                            already_up_to_date: pull_result.already_up_to_date,
-                            commits_pulled: pull_result.commits_pulled,
-                            message: pull_result.message,
-                        }
-                    }
-                    Err(e) => {
-                        emit_progress(
-                            app,
-                            "pull_all",
-                            current,
-                            total,
-                            branch,
-                            "failed",
-                            Some(e.message.clone()),
-                        );
-
-                        // H10: Minimise lock hold time — save outside lock
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_failed(branch, e.message.clone());
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { save_checkpoint(app, &s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: false,
-                            already_up_to_date: false,
-                            commits_pulled: 0,
-                            message: e.message,
-                        }
-                    }
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: false,
+                    already_up_to_date: false,
+                    commits_pulled: 0,
+                    message: e.message,
                 }
-            })
-            .collect()
+            }
+        }
     });
 
     // M2: Calculate summary stats with separate cancelled field for accurate reporting
@@ -1639,11 +1576,8 @@ pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle
         .count() as u32;
 
     // Mark operation as completed and clean up state file
-    if let Ok(mut state) = op_state_mutex.lock() {
-        state.mark_completed();
-        // Delete state file on successful completion
-        let _ = operation_state::delete_state(&state.id);
-    }
+    op_state.mark_completed();
+    let _ = operation_state::delete_state(&op_state.id);
 
     // The cancel_token is automatically cleaned up when it goes out of scope (Drop impl)
 
@@ -1741,137 +1675,90 @@ pub fn resume_pull_all_operation(
         );
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(default_thread_count())
-        .build()
-        .map_err(|e| {
-            eprintln!("[wt] Failed to create thread pool: {}", e);
-            WtError::new(
-                "THREAD_POOL_ERROR",
-                format!("Failed to create thread pool: {}", e),
-            )
-        })?;
-
-    // Clone for parallel closure
-    let cancel_token_ref = cancel_token.clone();
-    let op_state_mutex = Arc::new(Mutex::new(op_state));
-    let op_state_ref = Arc::clone(&op_state_mutex);
 
     // Execute pulls for pending items only
-    let _new_results: Vec<PullAllWorktree> = pool.install(|| {
-        pending_branches
-            .par_iter()
-            .map(|branch| {
-                // Find the index of this branch for progress reporting
-                let current = {
-                    if let Ok(state) = op_state_ref.lock() {
-                        state
-                            .items
-                            .iter()
-                            .position(|i| &i.name == branch)
-                            .map(|i| (i + 1) as u32)
-                            .unwrap_or(1)
-                    } else {
-                        1
-                    }
+    let _new_results: Vec<PullAllWorktree> = map_pull_targets(&pending_branches, |(_, branch)| {
+        // Find the index of this branch for progress reporting
+        let current = op_state.items.iter().position(|i| &i.name == branch)
+            .map(|i| (i + 1) as u32).unwrap_or(1);
+
+        // Check for cancellation before starting
+        if cancel_token.is_cancelled() {
+            emit_progress(
+                app,
+                "pull_all",
+                current,
+                total,
+                branch,
+                "skipped",
+                Some("cancelled".to_string()),
+            );
+
+            op_state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
+            save_checkpoint(app, &op_state);
+
+            return PullAllWorktree {
+                branch: branch.clone(),
+                success: false,
+                already_up_to_date: false,
+                commits_pulled: 0,
+                message: "Operation cancelled".to_string(),
+            };
+        }
+
+        emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+
+        let result = pull_worktree(app, &repo_name, branch).and_then(require_successful_pull);
+
+        match result {
+            Ok(pull_result) => {
+                let details = if pull_result.already_up_to_date {
+                    Some("up to date".to_string())
+                } else {
+                    Some(format!("+{} commits", pull_result.commits_pulled))
                 };
 
-                // Check for cancellation before starting
-                if cancel_token_ref.is_cancelled() {
-                    emit_progress(
-                        app,
-                        "pull_all",
-                        current,
-                        total,
-                        branch,
-                        "skipped",
-                        Some("cancelled".to_string()),
-                    );
+                emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
 
-                    let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                        state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
-                        Some(state.clone())
-                    } else { None };
-                    if let Some(s) = state_snapshot { save_checkpoint(app, &s); }
+                op_state.mark_item_success(branch, details);
+                save_checkpoint(app, &op_state);
 
-                    return PullAllWorktree {
-                        branch: branch.clone(),
-                        success: false,
-                        already_up_to_date: false,
-                        commits_pulled: 0,
-                        message: "Operation cancelled".to_string(),
-                    };
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: true,
+                    already_up_to_date: pull_result.already_up_to_date,
+                    commits_pulled: pull_result.commits_pulled,
+                    message: pull_result.message,
                 }
+            }
+            Err(e) => {
+                emit_progress(
+                    app,
+                    "pull_all",
+                    current,
+                    total,
+                    branch,
+                    "failed",
+                    Some(e.message.clone()),
+                );
 
-                emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+                op_state.mark_item_failed(branch, e.message.clone());
+                save_checkpoint(app, &op_state);
 
-                let result = pull_worktree(app, &repo_name, branch).and_then(require_successful_pull);
-
-                match result {
-                    Ok(pull_result) => {
-                        let details = if pull_result.already_up_to_date {
-                            Some("up to date".to_string())
-                        } else {
-                            Some(format!("+{} commits", pull_result.commits_pulled))
-                        };
-
-                        emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
-
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_success(branch, details);
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { save_checkpoint(app, &s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: true,
-                            already_up_to_date: pull_result.already_up_to_date,
-                            commits_pulled: pull_result.commits_pulled,
-                            message: pull_result.message,
-                        }
-                    }
-                    Err(e) => {
-                        emit_progress(
-                            app,
-                            "pull_all",
-                            current,
-                            total,
-                            branch,
-                            "failed",
-                            Some(e.message.clone()),
-                        );
-
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_failed(branch, e.message.clone());
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { save_checkpoint(app, &s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: false,
-                            already_up_to_date: false,
-                            commits_pulled: 0,
-                            message: e.message,
-                        }
-                    }
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: false,
+                    already_up_to_date: false,
+                    commits_pulled: 0,
+                    message: e.message,
                 }
-            })
-            .collect()
+            }
+        }
     });
 
-    // Build final result from operation state
-    let final_state = op_state_mutex.lock().map_err(|_| {
-        WtError::new("INTERNAL_ERROR", "Failed to acquire operation state lock")
-    })?;
-
-    // Mark as completed and clean up
-    let mut state = final_state.clone();
-    state.mark_completed();
-    let _ = operation_state::delete_state(&state.id);
-
-    Ok(build_pull_all_result_from_state(&state))
+    op_state.mark_completed();
+    let _ = operation_state::delete_state(&op_state.id);
+    Ok(build_pull_all_result_from_state(&op_state))
 }
 
 /// Build a PullAllResult from an OperationState.
@@ -2575,6 +2462,19 @@ mod tests {
         assert_eq!(error.code, "DATABASE_UNSAFE");
         assert!(error.message.contains('\n'));
         assert!(command_output_error(true, "{}", "warning").is_none());
+    }
+
+    #[test]
+    fn pulls_sharing_refs_never_overlap() {
+        use std::sync::atomic::AtomicUsize;
+        let active = AtomicUsize::new(0);
+        let results = map_pull_targets(&[0; 8], |_| {
+            let overlapping = active.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            active.fetch_sub(1, Ordering::SeqCst);
+            overlapping
+        });
+        assert_eq!(results, vec![0; 8]);
     }
 
     #[test]
