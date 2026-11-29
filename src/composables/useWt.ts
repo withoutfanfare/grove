@@ -306,8 +306,8 @@ export function useWt() {
   /**
    * Pull all worktrees in a repository
    */
-  async function pullAllWorktrees(repoName: string, operationId?: string): Promise<PullAllResult> {
-    return await invoke<PullAllResult>('pull_all_worktrees', { repoName, operationId });
+  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: string[]): Promise<PullAllResult> {
+    return await invoke<PullAllResult>('pull_all_worktrees', { repoName, operationId, expectedTargets });
   }
 
   /**

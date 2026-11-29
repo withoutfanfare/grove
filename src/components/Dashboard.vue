@@ -5,6 +5,7 @@
  * The main application shell with sidebar, header, and content area.
  * Premium desktop-native design inspired by Linear, Raycast, and Arc.
  */
+import { confirmPull } from '../utils/confirmPull'
 import { onMounted, onUnmounted, watch, ref, computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
@@ -453,21 +454,18 @@ const worktreeToDelete = ref<Worktree | null>(null)
 // Batch operations
 const showBatchDeleteDialog = ref(false)
 const activeBatchOp = ref<'pull_all' | 'remove_all' | null>(null)
-const lastBatchDeleteOptions = ref<{ deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }>({
-  deleteBranch: true,
-  dropDb: false,
-  skipBackup: false,
-})
-
-// Worktrees backing the open batch-delete dialog (snapshot of the selection)
-const batchDeleteWorktrees = computed(() => selection.selectedWorktrees(worktrees.value))
+const batchRepo = ref('')
+const retryDeletePaths = ref<string[] | null>(null)
+const batchDeleteWorktrees = computed(() => retryDeletePaths.value
+  ? worktrees.value.filter(wt => retryDeletePaths.value!.includes(wt.path))
+  : selection.selectedWorktrees(worktrees.value))
 
 // Operation state
 const showPruneDialog = ref(false)
 const isBatchRunning = ref(false)
 
 // Progress panel state
-const { progress, startListening, markStopping, reset: resetProgress, getFailedItems, hasFailures, hasConflicts } = useOperationProgress()
+const { progress, startListening, markStopping, reset: resetProgress, hasFailures, hasConflicts } = useOperationProgress()
 const showProgressPanel = ref(false)
 const progressTitle = ref('')
 const progressValue = computed(() => progress.value)
@@ -579,71 +577,48 @@ async function handlePruneDone() {
   await fetchWorktrees({ silent: true })
 }
 
-async function handlePullAll() {
-  if (!selectedRepoName.value || isBatchRunning.value) return
-
-  activeBatchOp.value = 'pull_all'
-
-  // Phase 5: Build a map of branch names to worktree paths for conflict resolution actions
-  const worktreePathMap = new Map<string, string>()
-  for (const wt of worktrees.value) {
-    worktreePathMap.set(wt.branch || wt.path, wt.path)
-  }
-
-  // Don't pre-populate expected items - let the backend's progress events
-  // tell us what's being processed (ensures we show the correct repo's worktrees)
-  closeAllPanels()
-  progressTitle.value = 'Pulling All Worktrees'
-  const operationId = await beginBatch('pull_all', [], worktreePathMap)
-  if (!operationId) return
-  showProgressPanel.value = true
-
-  // Pause auto-refresh during operation
-  pauseAutoRefresh()
-  try {
-    const result = await pullAllWorktrees(selectedRepoName.value, operationId)
-    const failed = result?.worktrees.find(worktree => !worktree.success)
-    if (!result) {
-      toast.error('Failed to pull worktrees')
-    } else if (failed || result.summary.failed > 0) {
-      toast.error(failed?.message || 'Failed to pull worktrees. Check the remote and your network, then try again.')
-    } else {
-      toast.success('Pull all completed successfully')
-    }
-  } catch {
-    toast.error('Failed to pull worktrees')
-  } finally {
-    isBatchRunning.value = false
-    resumeAutoRefresh()
-  }
+function handlePullAll() {
+  return runConfirmedPull(worktrees.value, true)
 }
 
-async function handleBatchPull() {
-  if (isBatchRunning.value) return
-  if (!selectedRepoName.value) return
-  const branches = selection.selectedWorktrees(worktrees.value).map(wt => wt.branch || wt.path)
-  if (branches.length === 0) return
+function handleBatchPull() {
+  return runConfirmedPull(selection.selectedWorktrees(worktrees.value))
+}
 
-  const worktreePathMap = new Map<string, string>()
-  for (const wt of worktrees.value) {
-    worktreePathMap.set(wt.branch || wt.path, wt.path)
-  }
+async function runConfirmedPull(targets: Worktree[], all = false) {
+  const repo = selectedRepoName.value
+  if (!repo || !targets.length || isBatchRunning.value) return
+  const paths = new Map(targets.map(wt => [wt.branch || wt.path, wt.path]))
+  const branches = [...paths.keys()]
+  if (!await confirmPull(targets.map(wt => `${repo} · ${wt.branch || 'Detached HEAD'} · ${wt.path}`))) return
+  if (selectedRepoName.value !== repo || isBatchRunning.value) return
 
   closeAllPanels()
   activeBatchOp.value = 'pull_all'
-  progressTitle.value = `Pulling ${branches.length} Worktree${branches.length === 1 ? '' : 's'}`
-  const operationId = await beginBatch('pull_all', branches, worktreePathMap)
+  batchRepo.value = repo
+  progressTitle.value = all ? 'Pulling All Worktrees' : `Pulling ${branches.length} Worktrees`
+  const operationId = await beginBatch('pull_all', branches, paths)
   if (!operationId) return
   showProgressPanel.value = true
-
   pauseAutoRefresh()
   try {
-    const result = await pullSelectedWorktrees(selectedRepoName.value, branches, operationId)
-    if (!result) toast.error(error.value?.message || 'Failed to pull selected worktrees')
-    else if (result.summary.failed || result.summary.cancelled) toast.warning('Some worktrees were not pulled; review the results')
-    else selection.clear()
+    const result = all
+      ? await pullAllWorktrees(repo, operationId, branches)
+      : await pullSelectedWorktrees(repo, branches, operationId)
+    if (!result) {
+      handleProgressPanelClose()
+      toast.error(error.value?.message || 'Failed to pull worktrees')
+    } else if (result.summary.failed || result.summary.cancelled) {
+      const failed = result.worktrees.find(wt => !wt.success)
+      toast.error(failed?.message || 'Some worktrees were not pulled. Review the results.')
+    } else if (all) {
+      toast.success('Pull all completed successfully')
+    } else if (selectedRepoName.value === repo) {
+      selection.clear()
+    }
   } catch {
-    toast.error('Failed to pull selected worktrees')
+    handleProgressPanelClose()
+    toast.error('Failed to pull worktrees')
   } finally {
     isBatchRunning.value = false
     resumeAutoRefresh()
@@ -653,18 +628,20 @@ async function handleBatchPull() {
 function openBatchDeleteDialog() {
   if (isBatchRunning.value) return
   if (selectionCount.value === 0) return
+  retryDeletePaths.value = null
   showBatchDeleteDialog.value = true
 }
 
 async function handleBatchDeleteConfirm(options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }) {
   if (isBatchRunning.value) return
   showBatchDeleteDialog.value = false
-  if (!selectedRepoName.value) return
+  const repo = selectedRepoName.value
+  if (!repo) return
   // Detached worktrees have no branch, so they are removed by their path.
-  const branches = selection.selectedRemovalTargets(worktrees.value)
+  const branches = batchDeleteWorktrees.value.map(wt => wt.branch || wt.path)
   if (branches.length === 0) return
 
-  lastBatchDeleteOptions.value = options
+  batchRepo.value = repo
 
   const worktreePathMap = new Map<string, string>()
   for (const wt of worktrees.value) {
@@ -680,8 +657,9 @@ async function handleBatchDeleteConfirm(options: { deleteBranch: boolean; dropDb
 
   pauseAutoRefresh()
   try {
-    reportBatchRemoval(await removeSelectedWorktrees(selectedRepoName.value, branches, options, operationId))
+    reportBatchRemoval(await removeSelectedWorktrees(repo, branches, options, operationId))
   } catch {
+    handleProgressPanelClose()
     toast.error('Failed to delete selected worktrees')
   } finally {
     isBatchRunning.value = false
@@ -739,44 +717,17 @@ async function handleCancelOperation() {
 }
 
 async function handleRetryFailed() {
-  const failedBranches = getFailedItems()
-  if (failedBranches.length === 0 || !selectedRepoName.value) return
-
-  // Phase 5: Build a map of branch names to worktree paths for conflict resolution actions
-  const worktreePathMap = new Map<string, string>()
-  for (const wt of worktrees.value) {
-    const key = wt.branch || wt.path
-    if (failedBranches.includes(key)) {
-      worktreePathMap.set(key, wt.path)
-    }
-  }
-
-  await resetProgress()
+  if (isBatchRunning.value || batchRepo.value !== selectedRepoName.value) return
+  const failedItems = progress.value?.items.filter(item => item.status === 'failed' || item.status === 'conflict') ?? []
+  const targets = worktrees.value.filter(wt => failedItems.some(item => item.worktreePath === wt.path && item.item === (wt.branch || wt.path)))
+  if (!targets.length) return
 
   if (activeBatchOp.value === 'remove_all') {
-    progressTitle.value = `Retrying ${failedBranches.length} Failed`
-    const operationId = await beginBatch('remove_all', failedBranches, worktreePathMap)
-    if (!operationId) return
-    pauseAutoRefresh()
-    try {
-      reportBatchRemoval(await removeSelectedWorktrees(selectedRepoName.value, failedBranches, lastBatchDeleteOptions.value, operationId))
-    } finally {
-      isBatchRunning.value = false
-      resumeAutoRefresh()
-    }
-    return
-  }
-
-  // Default: pull retry
-  progressTitle.value = `Retrying ${failedBranches.length} Failed`
-  const operationId = await beginBatch('pull_all', failedBranches, worktreePathMap)
-  if (!operationId) return
-  pauseAutoRefresh()
-  try {
-    await pullSelectedWorktrees(selectedRepoName.value, failedBranches, operationId)
-  } finally {
-    isBatchRunning.value = false
-    resumeAutoRefresh()
+    handleProgressPanelClose()
+    retryDeletePaths.value = targets.map(wt => wt.path)
+    showBatchDeleteDialog.value = true
+  } else {
+    await runConfirmedPull(targets)
   }
 }
 

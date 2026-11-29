@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
+import { ask } from '@tauri-apps/plugin-dialog'
 import OverviewDashboard from './OverviewDashboard.vue'
 import { useWorktreeStore, useOverviewStore } from '@/stores'
 import { mockTauriInvoke, resetTauriMocks } from '@/test/setup'
@@ -252,6 +253,14 @@ describe('OverviewDashboard', () => {
     // The Behind group should be present with its Pull all button
     const bulkBtn = wrapper.find('.attention-bulk-action')
     expect(bulkBtn.exists()).toBe(true)
+
+    vi.mocked(ask).mockResolvedValueOnce(false)
+    mockTauriInvoke.mockClear()
+    await bulkBtn.trigger('click')
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('list_worktrees', { repoName: 'api' })
+    expect(ask).toHaveBeenCalledWith(expect.stringContaining('/repos/api/main'), expect.anything())
+    expect(mockTauriInvoke.mock.calls.some(c => c[0] === 'pull_worktree')).toBe(false)
 
     // Act: click Pull all and wait for all async work (pull + refreshRepos) to settle
     await bulkBtn.trigger('click')

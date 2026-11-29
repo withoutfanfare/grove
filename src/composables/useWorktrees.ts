@@ -537,9 +537,9 @@ export function useWorktrees() {
    * Pull all worktrees in a repository
    * Returns the pull-all result on success, null on failure
    */
-  async function pullAllWorktrees(repoName: string, operationId?: string): Promise<PullAllResult | null> {
+  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: string[]): Promise<PullAllResult | null> {
     try {
-      const result = await wt.pullAllWorktrees(repoName, operationId);
+      const result = await wt.pullAllWorktrees(repoName, operationId, expectedTargets);
       recordBatch('Pull all', repoName, result.worktrees.map((w) => ({ target: w.branch, ok: w.success, message: w.message })));
       // Refresh the worktree list after pulling all (debounced to prevent flicker)
       fetchWorktreesDebounced();

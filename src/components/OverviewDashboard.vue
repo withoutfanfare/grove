@@ -7,6 +7,7 @@
  * Recent panel right (~40%). Cached snapshots paint instantly; a background
  * refresh runs on mount, window focus, and manual refresh.
  */
+import { confirmPull } from '../utils/confirmPull'
 import { ref, computed, watch, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useWindowFocus } from '@vueuse/core'
@@ -253,16 +254,23 @@ async function runBulkPull(items: BulkPullItem[]): Promise<void> {
   }
 }
 
-function handlePullAllBehind() {
+async function handlePullAllBehind() {
+  const repos = repositories.value.map(repo => repo.name)
+  await refreshRepos(repos)
   // behindAttention is sorted by repo then branch, so a sequential walk
   // pulls one worktree at a time, grouped by repo (no parallel pulls)
-  void runBulkPull(
-    behindAttention.value.map((item) => ({
+  const items = behindAttention.value
+    .filter(item => repos.includes(item.repo) && !overviewStore.snapshots[item.repo]?.error && item.worktree.dirty === false && item.worktree.branch)
+    .map((item) => ({
       repo: item.repo,
       branch: item.worktree.branch,
       path: item.worktree.path,
     }))
-  )
+  if (!items.length) {
+    toast.info('No clean worktrees behind their upstream were found in the refreshed repositories')
+    return
+  }
+  if (await confirmPull(items.map(item => `${item.repo} · ${item.branch} · ${item.path}`))) await runBulkPull(items)
 }
 
 function handleBulkCancel() {

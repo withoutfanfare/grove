@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
+import { ask } from '@tauri-apps/plugin-dialog'
 import Dashboard from './Dashboard.vue'
 import BatchDeleteDialog from './BatchDeleteDialog.vue'
 import OperationProgressPanel from './OperationProgressPanel.vue'
@@ -176,6 +177,29 @@ describe('Dashboard batch selection', () => {
     wrapper.unmount()
   })
 
+  it('lists pull targets, honours cancellation and closes progress on a refused batch', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'demo', worktrees: 1 }])
+    store.selectRepository('demo')
+    const row = { path: '/r/topic', branch: 'topic', dirty: false, ahead: 0, behind: 1, sha: 's' }
+    mockTauriInvoke.mockImplementation(async command => {
+      if (command === 'get_worktree_status' || command === 'list_worktrees') return [row]
+      if (command === 'pull_all_worktrees') throw { code: 'OPERATION_BUSY', message: 'Busy' }
+    })
+    const wrapper = mountWithList()
+    await flushPromises()
+    vi.mocked(ask).mockResolvedValueOnce(false)
+    await wrapper.get('[title="Pull all worktrees"]').trigger('click')
+    await flushPromises()
+    expect(ask).toHaveBeenCalledWith(expect.stringContaining('/r/topic'), expect.anything())
+    expect(mockTauriInvoke.mock.calls.some(c => c[0] === 'pull_all_worktrees')).toBe(false)
+    await wrapper.get('[title="Pull all worktrees"]').trigger('click')
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('pull_all_worktrees', expect.objectContaining({ expectedTargets: ['topic'] }))
+    expect(wrapper.findComponent(OperationProgressPanel).props('isOpen')).toBe(false)
+    wrapper.unmount()
+  })
+
   function setUpBatchDelete(removeSelected: () => Promise<unknown>) {
     const store = useWorktreeStore()
     store.wtAvailable = true
@@ -240,10 +264,17 @@ describe('Dashboard batch selection', () => {
     store.setSelection(['/r/a'])
     await nextTick()
 
-    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', { deleteBranch: true, dropDb: false, skipBackup: false })
+    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', { deleteBranch: true, dropDb: true, skipBackup: true })
     await flushPromises()
     toasts.value = []
     wrapper.findComponent(OperationProgressPanel).vm.$emit('retry')
+    await flushPromises()
+
+    expect(mockTauriInvoke.mock.calls.filter(c => c[0] === 'remove_selected_worktrees')).toHaveLength(1)
+    const dialog = wrapper.findComponent(BatchDeleteDialog)
+    expect(dialog.props('isOpen')).toBe(true)
+    expect(dialog.props('worktrees')).toEqual([worktrees[0]])
+    dialog.vm.$emit('confirm', { deleteBranch: true, dropDb: false, skipBackup: false })
     await flushPromises()
 
     const [firstCall, retryCall] = mockTauriInvoke.mock.calls.filter(c => c[0] === 'remove_selected_worktrees')
