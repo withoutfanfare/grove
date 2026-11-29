@@ -277,3 +277,15 @@ fn setup_global_shortcuts(app: &tauri::AppHandle) {
 
     log::info!("Global shortcuts registered");
 }
+
+#[cfg(test)]
+mod capability_tests {
+    #[test]
+    fn the_main_webview_has_no_shell_grants() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        for grant in manifest["permissions"].as_array().unwrap() {
+            let id = grant.as_str().or_else(|| grant["identifier"].as_str()).unwrap();
+            assert!(!id.starts_with("shell:"), "unexpected shell grant {id}");
+        }
+    }
+}
