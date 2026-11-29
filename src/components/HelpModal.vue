@@ -70,8 +70,8 @@ const shortcuts = [
 
 // Global shortcuts (work even when Grove is not focused)
 const globalShortcuts = [
-  { keys: ['⌃', '⇧', 'G'], action: 'Toggle Grove window (show/hide)' },
-  { keys: ['⌃', '⇧', 'W'], action: 'Quick worktree switcher' },
+  { keys: ['⌘', '⇧', 'G'], action: 'Toggle Grove window (show/hide)' },
+  { keys: ['⌘', '⇧', 'W'], action: 'Quick worktree switcher' },
 ]
 
 async function openExternalDocs() {

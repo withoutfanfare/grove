@@ -16,5 +16,6 @@ it('explains registration and exposes the active Help tab and working shortcuts'
   expect(shortcuts).toContain('Copy worktree path')
   expect(shortcuts).toContain('Focus search')
   expect(shortcuts).not.toContain('Pull all worktrees')
+  expect(shortcuts.replace(/\s/g, '')).toContain('Quickworktreeswitcher⌘⇧W')
   wrapper.unmount()
 })
