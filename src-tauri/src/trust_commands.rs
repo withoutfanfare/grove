@@ -141,31 +141,43 @@ pub async fn get_removal_preflight(
     branch: String,
     delete_branch: bool,
     drop_db: bool,
+    no_backup: Option<bool>,
     allow_protected: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<Value, WtError> {
     tauri::async_runtime::spawn_blocking(move || {
         wt::validate_repo_name(&repo_name)?;
         let target = wt::removal_target_arg(&branch)?;
-        let mut args = vec!["removal-check", &repo_name, &target, "--json"];
-        if delete_branch {
-            args.push("--delete-branch");
-        }
-        if drop_db {
-            args.push("--drop-db");
-        }
-        if allow_protected.unwrap_or(false) {
-            args.push("--allow-protected");
-        }
+        let args = preflight_args(&repo_name, &target, delete_branch, drop_db, no_backup.unwrap_or(false), allow_protected.unwrap_or(false));
         data(&wt::execute_wt(&app, &args)?)
     })
     .await
     .map_err(|e| WtError::new("SPAWN_ERROR", e.to_string()))?
 }
 
+fn preflight_args<'a>(repo_name: &'a str, target: &'a str, delete_branch: bool, drop_db: bool, no_backup: bool, allow_protected: bool) -> Vec<&'a str> {
+    let mut args = vec!["removal-check", repo_name, target, "--json"];
+    if delete_branch {
+        args.push("--delete-branch");
+    }
+    if drop_db {
+        args.push("--drop-db");
+    }
+    if no_backup { args.push("--no-backup"); }
+    if allow_protected {
+        args.push("--allow-protected");
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_describes_the_selected_backup_policy() {
+        assert!(preflight_args("repo", "branch", false, true, true, false).contains(&"--no-backup"));
+        assert!(!preflight_args("repo", "branch", false, true, false, false).contains(&"--no-backup"));
+    }
     #[test]
     fn selection_cannot_expand_or_change_repository() {
         let original = json!({"repo":"fixture","targets":[{"name":"one","sha":"abc"},{"name":"two","sha":"def"}]});
