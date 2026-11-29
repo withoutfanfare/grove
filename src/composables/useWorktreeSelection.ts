@@ -4,7 +4,7 @@ import { useRepoConfigStore } from '../stores/repoConfig'
 import type { Worktree } from '../types'
 
 /** True if `branch` matches any protected pattern (exact or `*` glob). */
-function matchesProtected(branch: string, patterns: string[]): boolean {
+export function matchesProtected(branch: string, patterns: string[]): boolean {
   return patterns.some((pattern) => {
     if (pattern === branch) return true
     const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
@@ -28,8 +28,10 @@ export function useWorktreeSelection() {
   }
 
   /** Reason a worktree cannot be batch-selected, or null if it can. */
-  function unselectableReason(wt: Worktree): string | null {
-    const patterns = repoConfig.effectiveConfig?.protected_branches ?? []
+  function unselectableReason(wt: Worktree, repo = store.selectedRepoName): string | null {
+    if (!wt.branch) return null
+    const patterns = repo ? repoConfig.protectedBranches[repo] : undefined
+    if (!patterns) return 'Branch protection unavailable'
     if (matchesProtected(wt.branch, patterns)) return 'Protected — delete individually'
     return null
   }

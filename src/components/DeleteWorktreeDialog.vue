@@ -11,6 +11,7 @@ import { ref, computed, watch, nextTick } from 'vue'
 import type { Worktree, RemoveWorktreeResponse, RemovalPreflight } from '../types'
 import { isWtError } from '../types'
 import { useWorktrees, useToast, useWt } from '../composables'
+import { matchesProtected } from '../composables/useWorktreeSelection'
 import { useRepoConfigStore } from '../stores/repoConfig'
 import { useWorktreeStore } from '../stores'
 import { SButton, SModal, SCheckbox, SBadge, SInput } from '@stuntrocket/ui'
@@ -58,12 +59,7 @@ const cancelButtonRef = ref<InstanceType<typeof SButton> | null>(null)
 const isProtectedBranch = computed(() => {
   if (!props.worktree) return false
   const branch = props.worktree.branch
-  const patterns = repoConfigStore.effectiveConfig?.protected_branches ?? []
-  return patterns.some(pattern => {
-    if (pattern === branch) return true
-    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-    return new RegExp(`^${escaped}$`).test(branch)
-  })
+  return matchesProtected(branch, repoConfigStore.protectedBranches[props.repoName] ?? [])
 })
 
 const protectionOverridden = computed(() => {

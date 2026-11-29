@@ -15,6 +15,7 @@ import WorktreeStatusBadges from './WorktreeStatusBadges.vue'
 import WorktreeDetailsPanel from './WorktreeDetailsPanel.vue'
 import { useWorktrees, useToast, formatRelativeTime, useWorktreeDiagnostics, useOrphanedDetection, useWorktreeSelection } from '../composables'
 import { useSettingsStore } from '../stores/settings'
+import { matchesProtected } from '../composables/useWorktreeSelection'
 import { useRepoConfigStore } from '../stores/repoConfig'
 import { SKbd, SBadge, SDivider } from '@stuntrocket/ui'
 import { Dropdown, DropdownItem } from './ui'
@@ -43,8 +44,8 @@ const { isOrphaned } = useOrphanedDetection()
 const selection = useWorktreeSelection()
 const isSelected = computed(() => selection.isSelected(props.worktree.path))
 const selectionActive = computed(() => selection.hasSelection.value)
-const isSelectable = computed(() => selection.isSelectable(props.worktree))
-const unselectableReason = computed(() => selection.unselectableReason(props.worktree))
+const isSelectable = computed(() => !unselectableReason.value)
+const unselectableReason = computed(() => selection.unselectableReason(props.worktree, props.repoName))
 
 function handleCheckboxClick(e: MouseEvent) {
   e.stopPropagation()
@@ -63,12 +64,7 @@ const diffStats = computed(() => diffEntry.value?.value)
 // Branch protection detection
 const isProtectedBranch = computed(() => {
   const branch = props.worktree.branch
-  const patterns = repoConfigStore.effectiveConfig?.protected_branches ?? []
-  return patterns.some(pattern => {
-    if (pattern === branch) return true
-    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-    return new RegExp(`^${escaped}$`).test(branch)
-  })
+  return matchesProtected(branch, repoConfigStore.protectedBranches[props.repoName] ?? [])
 })
 
 // Orphaned worktree detection (remote branch deleted)
@@ -419,11 +415,11 @@ async function handleOpenAll() {
           <SBadge v-if="isOrphanedWorktree"
             variant="warning"
             class="!border-transparent gap-1 compact-badge"
-            title="No same-name branch in the last-fetched remote refs. That does not prove the branch was deleted or merged, or that removal is safe.">
+            title="The configured upstream branch is missing from the last-fetched remote references.">
             <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.878 9.878L3 3m6.878 6.878l4.242 4.242M15 12a3 3 0 00-3-3m0 0l7.5 7.5" />
             </svg>
-            No remote branch
+            Upstream gone
           </SBadge>
 
           <!-- Stale worktree badge (configurable threshold) -->

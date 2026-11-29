@@ -166,6 +166,7 @@ describe('WorktreeCard selection checkbox', () => {
     resetWorktreeDiagnosticsForTests()
     resetTauriMocks()
     mockTauriInvoke.mockResolvedValue(undefined)
+    useRepoConfigStore().protectedBranches.grove = []
   })
 
   const selectableWt: Worktree = {
@@ -194,7 +195,7 @@ describe('WorktreeCard selection checkbox', () => {
 
   it('disables the checkbox for protected branches and does not emit', async () => {
     const repoConfig = useRepoConfigStore()
-    repoConfig.effectiveConfig = { protected_branches: ['main'] } as any
+    repoConfig.protectedBranches.grove = ['main']
     const wrapper = mountSelectable({ ...selectableWt, branch: 'main' })
     const box = wrapper.find('[data-testid="wt-select"]')
     expect(box.attributes('disabled')).toBeDefined()

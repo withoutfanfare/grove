@@ -13,6 +13,9 @@ import { isWtError } from '../types';
 
 export const useRepoConfigStore = defineStore('repoConfig', () => {
   // State
+  const protectedBranches = ref<Record<string, string[]>>({});
+  let lastRead = 0;
+  const latestByRepo = new Map<string, number>();
   const effectiveConfig = ref<Config | null>(null);
   const configFiles = ref<ConfigFileMeta[]>([]);
   const openFile = ref<ConfigFileContents | null>(null);
@@ -37,17 +40,26 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
 
   // Actions
   async function loadEffectiveConfig(repoName?: string): Promise<void> {
+    const read = ++lastRead;
+    if (repoName) latestByRepo.set(repoName, read);
+    effectiveConfig.value = null;
     loading.value = true;
     error.value = null;
     try {
-      effectiveConfig.value = await invoke<Config>('get_config', {
+      const config = await invoke<Config>('get_config', {
         repoName: repoName ?? null,
       });
+      if (repoName && latestByRepo.get(repoName) === read) {
+        if (config?.protected_branches) protectedBranches.value[repoName] = config.protected_branches;
+        else delete protectedBranches.value[repoName];
+      }
+      if (read === lastRead) effectiveConfig.value = config;
     } catch (e) {
-      error.value = isWtError(e) ? e : { code: 'UNKNOWN', message: String(e) };
+      if (repoName && latestByRepo.get(repoName) === read) delete protectedBranches.value[repoName];
+      if (read === lastRead) error.value = isWtError(e) ? e : { code: 'UNKNOWN', message: String(e) };
       throw e;
     } finally {
-      loading.value = false;
+      if (read === lastRead) loading.value = false;
     }
   }
 
@@ -143,6 +155,9 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
   }
 
   function reset(): void {
+    lastRead++;
+    latestByRepo.clear();
+    protectedBranches.value = {};
     effectiveConfig.value = null;
     configFiles.value = [];
     openFile.value = null;
@@ -154,6 +169,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
   return {
     // State
     effectiveConfig,
+    protectedBranches,
     configFiles,
     openFile,
     loading,

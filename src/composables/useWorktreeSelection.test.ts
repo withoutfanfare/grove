@@ -3,6 +3,7 @@ import { setActivePinia, createPinia } from 'pinia'
 import { useWorktreeSelection } from './useWorktreeSelection'
 import { useWorktreeStore } from '../stores'
 import { useRepoConfigStore } from '../stores/repoConfig'
+import { mockTauriInvoke } from '@/test/setup'
 import type { Worktree } from '../types'
 
 const mk = (path: string, branch: string, dirty = false): Worktree => ({
@@ -20,9 +21,9 @@ describe('useWorktreeSelection', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     const repoConfig = useRepoConfigStore()
-    repoConfig.effectiveConfig = {
-      protected_branches: ['main', 'release/*'],
-    } as any
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 4 }])
+    useWorktreeStore().selectRepository('demo')
+    repoConfig.protectedBranches.demo = ['main', 'release/*']
   })
 
   it('marks protected worktrees unselectable but lets detached ones be selected', () => {
@@ -31,6 +32,23 @@ describe('useWorktreeSelection', () => {
     expect(sel.isSelectable(list[1])).toBe(false)
     expect(sel.unselectableReason(list[1])).toMatch(/Protected/)
     expect(sel.isSelectable(list[3])).toBe(true)
+  })
+
+  it('never uses repository or global patterns from another config load', async () => {
+    const config = useRepoConfigStore()
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'a', worktrees: 1 }, { name: 'b', worktrees: 1 }])
+    store.selectRepository('a')
+    const sel = useWorktreeSelection()
+    mockTauriInvoke.mockResolvedValueOnce({ protected_branches: ['main'] })
+    await config.loadEffectiveConfig('a')
+    mockTauriInvoke.mockResolvedValueOnce({ protected_branches: [] })
+    await config.loadEffectiveConfig()
+    expect(sel.isSelectable(list[1])).toBe(false)
+    store.selectRepository('b')
+    mockTauriInvoke.mockRejectedValueOnce(new Error('unavailable'))
+    await expect(config.loadEffectiveConfig('b')).rejects.toThrow('unavailable')
+    expect(sel.unselectableReason(list[0])).toMatch(/unavailable/i)
   })
 
   it('ignores toggle on unselectable worktrees', () => {

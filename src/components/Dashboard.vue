@@ -11,6 +11,7 @@ import { storeToRefs } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { useRepoConfigStore } from '../stores/repoConfig'
 import { useWorktreeStore, useSettingsStore } from '../stores'
 import { useRepos, useWorktrees, useWt, useOperationProgress, useAutoRefresh, useSearch, useKeyboardShortcuts, useListNavigation, useShortcutTooltip, useToast, useWorktreeWatcher, useCommandRegistry, useWorktreeFilters, useWorktreeSelection, useBackgroundFetch, useStaleDetection, useTrayBadge, useRecentSwitches, useUpdater, useOverview } from '../composables'
 import type { Worktree, RemoveSelectedResult } from '../types'
@@ -345,6 +346,11 @@ async function registerDroppedRepository(droppedPath: string) {
     toast.error(msg)
   }
 }
+
+const repoConfig = useRepoConfigStore()
+watch(selectedRepoName, repo => {
+  if (repo) void repoConfig.loadEffectiveConfig(repo).catch(() => {})
+}, { immediate: true })
 
 // Watch for repo selection changes with race condition protection
 watch(selectedRepoName, async (newName, oldName) => {
