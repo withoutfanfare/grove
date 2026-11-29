@@ -116,3 +116,10 @@ describe('scoring reference data', () => {
     expect(SEVERITY_BRACKETS.map((b) => b.label)).toEqual(['Healthy', 'Warning', 'Critical'])
   })
 })
+
+it.each(['behind-unknown', 'status-unknown'])('explains incomplete check %s', token => {
+  const [finding] = parseHealthIssueMessage(token)
+  expect(finding.kind).toBe(token)
+  expect(finding.title).not.toBe(token)
+  expect(finding.scoreImpact).toBe(0)
+})

@@ -178,12 +178,12 @@ function healthSummary(messages: string[]): string {
         </div>
         <ul class="attention-items">
           <li v-for="item in dirtyAttention" :key="item.worktree.path" class="attention-item">
-            <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch)">
+            <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch || item.worktree.path)">
               <span class="attention-item-title">
                 <span class="severity-dot bg-warning" />
                 <span class="font-mono">{{ item.repo }}</span>
                 <span class="text-text-muted">·</span>
-                <span class="truncate">{{ item.worktree.branch }}</span>
+                <span class="truncate">{{ item.worktree.branch || item.worktree.path }}</span>
               </span>
               <span class="attention-item-sub">Uncommitted changes</span>
             </button>
@@ -205,12 +205,12 @@ function healthSummary(messages: string[]): string {
         <ul class="attention-items">
           <li v-for="item in behindAttention" :key="item.worktree.path" class="attention-item-stack">
             <div class="attention-item">
-              <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch)">
+              <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch || item.worktree.path)">
                 <span class="attention-item-title">
                   <span class="severity-dot bg-accent" />
                   <span class="font-mono">{{ item.repo }}</span>
                   <span class="text-text-muted">·</span>
-                  <span class="truncate">{{ item.worktree.branch }}</span>
+                  <span class="truncate">{{ item.worktree.branch || item.worktree.path }}</span>
                 </span>
                 <span class="attention-item-sub">
                   {{ item.worktree.behind }} commit{{ item.worktree.behind === 1 ? '' : 's' }} behind
@@ -218,12 +218,12 @@ function healthSummary(messages: string[]): string {
               </button>
               <button class="attention-action"
                 :disabled="isBusy(`${item.repo}/${item.worktree.branch}`) || bulkPulling"
-                @click="emit('pull', item.repo, item.worktree.branch)">
+                @click="emit('pull', item.repo, item.worktree.branch || item.worktree.path)">
                 {{ isBusy(`${item.repo}/${item.worktree.branch}`) ? 'Pulling…' : 'Pull' }}
               </button>
             </div>
-            <p v-if="errorFor(item.repo, item.worktree.branch)" class="attention-item-error">
-              {{ errorFor(item.repo, item.worktree.branch) }}
+            <p v-if="errorFor(item.repo, item.worktree.branch || item.worktree.path)" class="attention-item-error">
+              {{ errorFor(item.repo, item.worktree.branch || item.worktree.path) }}
             </p>
           </li>
         </ul>
@@ -237,16 +237,16 @@ function healthSummary(messages: string[]): string {
         </div>
         <ul class="attention-items">
           <li v-for="item in staleAttention" :key="item.worktree.path" class="attention-item">
-            <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch)">
+            <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch || item.worktree.path)">
               <span class="attention-item-title">
                 <span class="severity-dot bg-warning" />
                 <span class="font-mono">{{ item.repo }}</span>
                 <span class="text-text-muted">·</span>
-                <span class="truncate">{{ item.worktree.branch }}</span>
+                <span class="truncate">{{ item.worktree.branch || item.worktree.path }}</span>
               </span>
               <span class="attention-item-sub">Behind {{ item.worktree.base_ref || 'base' }} beyond the stale threshold · sync it</span>
             </button>
-            <button class="attention-action" @click="emit('navigate', item.repo, item.worktree.branch)">Go to</button>
+            <button class="attention-action" @click="emit('navigate', item.repo, item.worktree.branch || item.worktree.path)">Go to</button>
           </li>
         </ul>
       </div>
@@ -263,12 +263,12 @@ function healthSummary(messages: string[]): string {
         </div>
         <ul class="attention-items">
           <li v-for="item in cleanupAttention" :key="item.worktree.path" class="attention-item">
-            <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch)">
+            <button class="attention-item-body" @click="emit('navigate', item.repo, item.worktree.branch || item.worktree.path)">
               <span class="attention-item-title">
                 <span class="severity-dot bg-text-muted" />
                 <span class="font-mono">{{ item.repo }}</span>
                 <span class="text-text-muted">·</span>
-                <span class="truncate">{{ item.worktree.branch }}</span>
+                <span class="truncate">{{ item.worktree.branch || item.worktree.path }}</span>
               </span>
               <span class="attention-item-sub">{{ cleanupLabel(item.worktree) }}</span>
             </button>

@@ -131,18 +131,18 @@ function toggleDetails() {
 }
 
 function handleSelect() {
-  emit('select', props.worktree.branch)
+  emit('select', props.worktree.branch || props.worktree.path)
   toggleDetails()
 }
 
 // Computed properties for operation state from centralised tracking
-const operationState = computed(() => getWorktreeOperation(props.repoName, props.worktree.branch))
+const operationState = computed(() => getWorktreeOperation(props.repoName, props.worktree.branch || props.worktree.path))
 const isPulling = computed(() => operationState.value === 'pulling' || isLocalPulling.value)
 const isSyncing = computed(() => operationState.value === 'syncing' || isLocalSyncing.value)
-const isBusy = computed(() => isWorktreeBusy(props.repoName, props.worktree.branch) || isLocalPulling.value || isLocalSyncing.value)
+const isBusy = computed(() => isWorktreeBusy(props.repoName, props.worktree.branch || props.worktree.path) || isLocalPulling.value || isLocalSyncing.value)
 
 // ── Worktree Notes ───────────────────────────────────────────────────
-const noteText = computed(() => settingsStore.getWorktreeNote(props.repoName, props.worktree.branch))
+const noteText = computed(() => settingsStore.getWorktreeNote(props.repoName, props.worktree.branch || props.worktree.path))
 const isEditingNote = ref(false)
 const editNoteValue = ref('')
 
@@ -152,7 +152,7 @@ function startEditNote() {
 }
 
 function saveNote() {
-  settingsStore.setWorktreeNote(props.repoName, props.worktree.branch, editNoteValue.value)
+  settingsStore.setWorktreeNote(props.repoName, props.worktree.branch || props.worktree.path, editNoteValue.value)
   isEditingNote.value = false
 }
 
@@ -162,7 +162,7 @@ function cancelEditNote() {
 }
 
 function deleteNote() {
-  settingsStore.deleteWorktreeNote(props.repoName, props.worktree.branch)
+  settingsStore.deleteWorktreeNote(props.repoName, props.worktree.branch || props.worktree.path)
   isEditingNote.value = false
 }
 

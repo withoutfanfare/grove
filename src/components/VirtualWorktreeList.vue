@@ -68,7 +68,7 @@ watch(
   () => props.focusedBranch,
   (branch) => {
     if (branch) {
-      const index = props.worktrees.findIndex(wt => wt.branch === branch)
+      const index = props.worktrees.findIndex(wt => (wt.branch || wt.path) === branch)
       if (index !== -1) {
         virtualizer.value.scrollToIndex(index, { align: 'center' })
       }
@@ -102,7 +102,7 @@ function handleDelete(worktree: Worktree) {
       <!-- Virtual items positioned absolutely -->
       <div
         v-for="virtualRow in virtualItems"
-        :id="`worktree-${worktrees[virtualRow.index].branch}`"
+        :id="`worktree-${worktrees[virtualRow.index].branch || worktrees[virtualRow.index].path}`"
         :key="virtualRow.index"
         :data-index="virtualRow.index"
         class="virtual-scroll-item"
@@ -113,8 +113,8 @@ function handleDelete(worktree: Worktree) {
         <WorktreeCard
           :worktree="worktrees[virtualRow.index]"
           :repo-name="repoName"
-          :focused="focusedBranch === worktrees[virtualRow.index].branch"
-          :initially-expanded="expandOnFocus && focusedBranch === worktrees[virtualRow.index].branch"
+          :focused="focusedBranch === (worktrees[virtualRow.index].branch || worktrees[virtualRow.index].path)"
+          :initially-expanded="expandOnFocus && focusedBranch === (worktrees[virtualRow.index].branch || worktrees[virtualRow.index].path)"
           @delete="handleDelete"
           @select="(b) => emit('select', b)"
           @toggle-select="(payload) => emit('toggle-select', payload)"

@@ -176,7 +176,7 @@ const comparisonFacts = computed(() => {
 // "Why this grade?": the repository health check's findings for this worktree
 const healthSnapshot = computed(() => overviewStore.snapshots[props.repoName])
 const gradeFindings = computed(() => {
-  const entry = healthSnapshot.value?.health?.worktrees.find((w) => w.branch === props.worktree.branch)
+  const entry = healthSnapshot.value?.health?.worktrees.find((w) => w.path ? w.path === props.worktree.path : w.branch === props.worktree.branch)
   return entry ? entry.issues.flatMap(parseHealthIssueMessage) : null
 })
 const healthCheckedText = computed(() => {

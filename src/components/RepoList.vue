@@ -880,7 +880,7 @@ onMounted(() => {
             <div class="group px-3 py-2.5 rounded-lg bg-surface-overlay/50 hover:bg-surface-overlay transition-colors">
               <!-- Header - clickable to navigate to worktree -->
               <button class="flex items-start gap-2 w-full text-left"
-                @click="handleNavigateToRecent(recent.repo, recent.branch)">
+                @click="handleNavigateToRecent(recent.repo, recent.branch === '(detached)' ? recent.path : recent.branch)">
                 <!-- Status dot -->
                 <span :class="[
                   'mt-1.5 w-2 h-2 rounded-full flex-shrink-0 transition-colors',
@@ -890,7 +890,7 @@ onMounted(() => {
                 <!-- Content -->
                 <div class="flex-1 min-w-0">
                   <span class="block text-sm font-medium text-text-primary truncate">
-                    {{ recent.branch }}
+                    {{ recent.branch === '(detached)' ? recent.path : recent.branch }}
                   </span>
                   <span class="block text-[10px] leading-4 text-text-muted truncate mt-0.5">
                     {{ recent.repo }}

@@ -12,6 +12,8 @@ export type HealthFindingKind =
   | 'changes'
   | 'age'
   | 'unmerged'
+  | 'behind-unknown'
+  | 'status-unknown'
   | 'merge-unknown'
   | 'untracked'
   | 'unknown';
@@ -125,6 +127,19 @@ function parseToken(token: string): HealthFinding {
       explanation: "No recent commits. That alone does not mean the work is finished or safe to remove.",
       scoreImpact: ageImpact(value),
       actions: [ACTIONS['view-worktree'], ACTIONS.remove],
+    };
+  }
+
+  if (token === 'behind-unknown' || token === 'status-unknown') {
+    return {
+      kind: token,
+      raw: token,
+      title: token === 'behind-unknown' ? 'Distance behind base unknown' : 'Working tree status unknown',
+      explanation: token === 'behind-unknown'
+        ? 'Git could not compare this worktree with its base branch.'
+        : 'Git could not check this worktree for uncommitted changes.',
+      scoreImpact: 0,
+      actions: [ACTIONS['view-worktree']],
     };
   }
 

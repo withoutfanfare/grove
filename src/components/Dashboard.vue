@@ -123,7 +123,7 @@ const searchInputRef = ref<{ focus: () => void } | null>(null)
 // Filtered worktrees: apply text search, then structured filters and sort
 const filteredWorktrees = computed(() => {
   const searched = searchFilterWorktrees(worktrees.value, (wt) =>
-    selectedRepoName.value ? settingsStore.getWorktreeNote(selectedRepoName.value, wt.branch) : ''
+    selectedRepoName.value ? settingsStore.getWorktreeNote(selectedRepoName.value, wt.branch || wt.path) : ''
   )
   return applyFiltersAndSort(searched)
 })
@@ -152,13 +152,13 @@ const worktreeNav = useListNavigation(() => filteredWorktrees.value)
 function selectPrevWorktree() {
   worktreeNav.navigateUp()
   const wt = worktreeNav.getCurrentItem()
-  if (wt) store.focusWorktree(wt.branch)
+  if (wt) store.focusWorktree(wt.branch || wt.path)
 }
 
 function selectNextWorktree() {
   worktreeNav.navigateDown()
   const wt = worktreeNav.getCurrentItem()
-  if (wt) store.focusWorktree(wt.branch)
+  if (wt) store.focusWorktree(wt.branch || wt.path)
 }
 
 // Content key for crossfade transitions when switching states
@@ -311,7 +311,7 @@ onUnmounted(() => {
 // Record worktree switches in recent history
 watch(focusedBranch, (branch) => {
   if (branch && selectedRepoName.value) {
-    const wt = worktrees.value.find(w => w.branch === branch)
+    const wt = worktrees.value.find(w => (w.branch || w.path) === branch)
     if (wt) {
       recordSwitch(selectedRepoName.value, branch, wt.path)
     }
@@ -422,7 +422,7 @@ watch(focusedBranch, (branch) => {
 // Keep J/K nav index in sync when focus changes from other sources (click/tray/Recent)
 watch(focusedBranch, (branch) => {
   if (!branch) return
-  const index = filteredWorktrees.value.findIndex(w => w.branch === branch)
+  const index = filteredWorktrees.value.findIndex(w => (w.branch || w.path) === branch)
   if (index !== -1) worktreeNav.selectIndex(index)
 })
 
@@ -795,7 +795,7 @@ function toggleCommandPalette() {
 
 // Helper to get the currently focused worktree object
 function getFocusedWorktree() {
-  return worktrees.value.find((wt) => wt.branch === focusedBranch.value) ?? null
+  return worktrees.value.find((wt) => (wt.branch || wt.path) === focusedBranch.value) ?? null
 }
 
 async function copyFocusedWorktreeValue(
@@ -1364,10 +1364,10 @@ async function handleTitlebarDrag(e: MouseEvent) {
                   <!-- Animated list for smaller lists (better UX with transitions) -->
                   <div v-else class="space-y-2.5">
                     <TransitionGroup name="list" appear @before-enter="onListBeforeEnter" @after-enter="onListAfterEnter">
-                      <WorktreeCard v-for="(wt, index) in filteredWorktrees" :id="`worktree-${wt.branch}`" :key="wt.path"
+                      <WorktreeCard v-for="(wt, index) in filteredWorktrees" :id="`worktree-${wt.branch || wt.path}`" :key="wt.path"
                         :data-index="index"
-                        :worktree="wt" :repo-name="selectedRepoName!" :focused="focusedBranch === wt.branch"
-                        :initially-expanded="expandOnFocus && focusedBranch === wt.branch"
+                        :worktree="wt" :repo-name="selectedRepoName!" :focused="focusedBranch === (wt.branch || wt.path)"
+                        :initially-expanded="expandOnFocus && focusedBranch === (wt.branch || wt.path)"
                         @delete="handleDeleteWorktree" @select="handleSelectWorktree" @toggle-select="handleToggleSelect" />
                     </TransitionGroup>
                   </div>

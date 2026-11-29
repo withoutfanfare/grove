@@ -186,10 +186,10 @@ export const useOverviewStore = defineStore('overview', () => {
     for (const snap of Object.values(snapshots.value)) {
       if (!snap.health) continue;
       for (const issue of snap.health.issues) {
-        const key = `${snap.repo}\0${issue.worktree}`;
+        const key = `${snap.repo}\0${issue.path || issue.worktree}`;
         const existing = items.get(key);
         if (!existing) {
-          items.set(key, { repo: snap.repo, issue: { worktree: issue.worktree, severity: issue.severity, messages: [issue.message] } });
+          items.set(key, { repo: snap.repo, issue: { worktree: issue.worktree === '(detached)' && issue.path ? issue.path : issue.worktree, severity: issue.severity, messages: [issue.message] } });
           continue;
         }
 

@@ -377,6 +377,7 @@ export interface BranchesResult {
  * Issue found during health check
  */
 export interface HealthIssue {
+  path?: string;
   /** Severity: "warning" or "critical" */
   severity: Severity;
   /** Worktree branch name */
@@ -389,6 +390,7 @@ export interface HealthIssue {
  * Per-worktree health details
  */
 export interface WorktreeHealth {
+  path?: string;
   /** Branch name */
   branch: string;
   /** Health grade (A, B, C, D, F) */
@@ -421,6 +423,7 @@ export interface HealthResult {
   overall_grade: HealthGrade;
   /** Overall score (0-100) */
   overall_score: number;
+  score?: number | null;
   /** Number of worktrees */
   worktree_count: number;
   /** Summary counts */
