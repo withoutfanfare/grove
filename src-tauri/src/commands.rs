@@ -1947,6 +1947,16 @@ pub async fn get_remote_branches(
 // Repository Registration
 // ============================================================================
 
+fn registration_path(path: &str) -> Result<PathBuf, WtError> {
+    let validated = validate_path(path)?;
+
+    if !validated.is_dir() {
+        return Err(WtError::new("INVALID_REPO", "Choose a Git repository directory"));
+    }
+
+    Ok(validated)
+}
+
 /// Register an existing git repository by path.
 ///
 /// Validates the path is a git repository, then calls `wt register`.
@@ -1956,16 +1966,7 @@ pub async fn register_repository(
     path: String,
     app: tauri::AppHandle,
 ) -> Result<(), WtError> {
-    let validated = validate_path(&path)?;
-
-    // Check that it's a git repository
-    let git_dir = validated.join(".git");
-    if !git_dir.exists() {
-        return Err(WtError::new(
-            "INVALID_REPO",
-            "The dropped folder is not a git repository (no .git directory found)",
-        ));
-    }
+    let validated = registration_path(&path)?;
 
     spawn_blocking(move || wt::register_repo(&app, &validated))
         .await
@@ -2131,6 +2132,13 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registration_accepts_bare_repository_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Command::new("git").args(["init", "--bare", "--quiet"]).arg(dir.path()).status().unwrap().success());
+        assert_eq!(registration_path(dir.path().to_str().unwrap()).unwrap(), dir.path().canonicalize().unwrap());
+    }
+
     #[test]
     fn tray_refresh_dispatches_sidecar_work_off_the_event_thread() {
         fn needs_future<F: std::future::Future>(_: fn(tauri::AppHandle) -> F) {}
