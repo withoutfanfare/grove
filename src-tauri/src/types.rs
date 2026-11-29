@@ -312,6 +312,8 @@ pub struct Branch {
     /// Branch type: local or remote (H15: now a proper enum)
     #[serde(rename = "type")]
     pub branch_type: BranchType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_gone: Option<bool>,
     /// Whether a worktree exists for this branch
     pub has_worktree: bool,
     /// Path to worktree if it exists
@@ -1262,6 +1264,14 @@ mod tests {
         assert_eq!(wt.branch, "feature/test");
         assert!(wt.dirty);
         assert_eq!(wt.health_grade, Some(HealthGrade::B));
+    }
+
+    #[test]
+    fn branch_reports_its_missing_upstream_to_the_ui() {
+        let branch: Branch = serde_json::from_value(serde_json::json!({
+            "name":"topic","type":"local","has_worktree":true,"sha":"1234567","upstream_gone":true
+        })).unwrap();
+        assert_eq!(serde_json::to_value(branch).unwrap()["upstream_gone"], true);
     }
 
     #[test]
