@@ -2136,7 +2136,7 @@ fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
         };
         report.push_str(&format!(
             "| {} | {} | {} | {} |\n",
-            health_label(&wt.branch, wt.path.as_deref()).replace('|', "\\|"), wt.grade,
+            health_label(&wt.branch, wt.path.as_deref()).replace('|', "\\|").replace(['\r', '\n'], " "), wt.grade,
             if wt.grade == crate::types::HealthGrade::Unknown { "Unknown".into() } else { wt.score.to_string() },
             issues_str
         ));

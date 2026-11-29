@@ -218,6 +218,7 @@ async function save() {
     }
 
     await updateConfigKeys('global', updates)
+    await repoConfigStore.reloadProtectedBranches()
     toast.success('Configuration saved')
 
     // Reload to get fresh state

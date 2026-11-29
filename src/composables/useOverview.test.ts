@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useOverview } from './useOverview'
 import { useWorktreeStore, useOverviewStore } from '../stores'
@@ -182,6 +182,28 @@ describe('useOverview', () => {
     await Promise.all([automatic, forced])
     expect(healthCallCount()).toBe(1)
     expect(useOverviewStore().snapshots.demo.worktrees[0].branch).toBe('main')
+  })
+
+  it('re-lists once for automatic refreshes that arrive while checks are running', async () => {
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 1 }])
+    let rows = [makeWorktree()]
+    let releaseHealth!: () => void
+    mockTauriInvoke.mockImplementation((command: string) => {
+      if (command === 'list_worktrees') return Promise.resolve(rows)
+      if (command === 'get_repo_health') return new Promise(resolve => { releaseHealth = () => resolve(healthFixture) })
+      if (command === 'get_repo_disk_usage') return Promise.resolve(diskFixture)
+      return Promise.resolve(undefined)
+    })
+    const first = useOverview().refreshAll()
+    await vi.waitFor(() => expect(healthCallCount()).toBe(1))
+    rows = [makeWorktree(), makeWorktree({ branch: 'added', path: '/repos/demo/added' })]
+    const focus = useOverview().refreshAll()
+    const again = useOverview().refreshAll()
+    releaseHealth()
+    await Promise.all([first, focus, again])
+    const listings = mockTauriInvoke.mock.calls.filter(call => call[0] === 'list_worktrees').length
+    expect(listings).toBe(2)
+    expect(useOverviewStore().snapshots.demo.worktrees.map(w => w.branch)).toEqual(['main', 'added'])
   })
 
   it('refreshRepos only re-fetches the given repos', async () => {

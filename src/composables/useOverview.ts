@@ -4,6 +4,7 @@ import { useWt } from './useWt';
 /** Maximum repos queried concurrently during the cheap tier */
 const CHEAP_TIER_CONCURRENCY = 3;
 const fullRuns = new WeakMap<ReturnType<typeof useOverviewStore>, Promise<void>>();
+const followUps = new WeakMap<ReturnType<typeof useOverviewStore>, Promise<void>>();
 const latestCheap = new Map<string, symbol>();
 const latestExpensive = new Map<string, symbol>();
 
@@ -108,10 +109,18 @@ export function useOverview() {
   async function refreshAll(opts?: { force?: boolean }): Promise<void> {
     const pending = fullRuns.get(overviewStore);
     if (pending) {
-      await pending;
-      // The finished run used the repository list from when it began; catch any repository added since.
-      if (opts?.force || worktreeStore.repositories.some((r) => !overviewStore.snapshots[r.name])) await refreshAll(opts);
-      return;
+      if (opts?.force) {
+        await pending;
+        await refreshAll(opts);
+        return;
+      }
+      // The active run may have listed a repository before this request: share one follow-up run.
+      let next = followUps.get(overviewStore);
+      if (!next) {
+        next = pending.then(() => { followUps.delete(overviewStore); return refreshAll(); });
+        followUps.set(overviewStore, next);
+      }
+      return next;
     }
     const repoNames = worktreeStore.repositories.map((r) => r.name);
     // A transient empty repo list must not wipe the snapshot cache

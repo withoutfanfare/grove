@@ -55,6 +55,15 @@ describe('useWorktreeSelection', () => {
     expect(sel.unselectableReason(list[0])).toMatch(/unavailable/i)
   })
 
+  it('re-reads cached rules after a global edit', async () => {
+    const sel = useWorktreeSelection()
+    expect(sel.isSelectable(list[0])).toBe(true)
+    mockTauriInvoke.mockResolvedValueOnce({ protected_branches: ['main', 'feature/*'] })
+    await useRepoConfigStore().reloadProtectedBranches()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('get_config', { repoName: 'demo' })
+    expect(sel.isSelectable(list[0])).toBe(false)
+  })
+
   it('ignores toggle on unselectable worktrees', () => {
     const sel = useWorktreeSelection()
     sel.toggle(list[1], {}, list)

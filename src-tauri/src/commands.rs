@@ -2035,9 +2035,9 @@ pub async fn show_worktree_context_menu(
         message: "Main window not found".to_string(),
     })?;
 
-    // A missing checkout still gets Pull, Delete and Copy Branch Name; only the path actions need it.
+    // A missing checkout or unusable URL still gets Pull, Delete and Copy Branch Name; only their own actions need them.
     let path = validate_path(&path).ok().map(|p| p.to_string_lossy().into_owned());
-    if let Some(url) = &url { validate_url(url)?; }
+    let url = url.filter(|url| validate_url(url).is_ok());
     let id = uuid::Uuid::new_v4().to_string();
     let menu = build_worktree_context_menu(&app, &id, path.is_some(), url.as_deref()).map_err(|e| WtError::new("MENU_ERROR", e.to_string()))?;
     *WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorktreeMenu { id, repo: repo_name, branch, path, url });
