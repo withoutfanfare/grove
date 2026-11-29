@@ -219,7 +219,6 @@ pub fn get_config_files(
 /// - KEY=value
 /// - KEY="value with spaces"
 /// - KEY='value with spaces'
-/// - export KEY=value
 /// - # comments
 /// - Inline comments after values
 pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
@@ -248,12 +247,6 @@ pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
             continue;
         }
 
-        // Handle 'export' prefix
-        let working_line = working_line
-            .strip_prefix("export ")
-            .unwrap_or(working_line)
-            .trim();
-
         // Parse KEY=VALUE
         if let Some(eq_pos) = working_line.find('=') {
             let key = working_line[..eq_pos].trim().to_string();
@@ -262,7 +255,7 @@ pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
             // Parse the value, handling quotes
             let value = parse_config_value(&raw_value);
 
-            if !key.is_empty() {
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
                 entries.push(ConfigEntry {
                     key: key.clone(),
                     value,
@@ -282,27 +275,36 @@ pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
 fn parse_config_value(raw: &str) -> String {
     let trimmed = raw.trim();
 
-    // Handle inline comments (but not inside quotes)
-    let value_part = if let Some(stripped) = trimmed.strip_prefix('"') {
-        // Double-quoted: find matching close quote
-        if let Some(end) = stripped.find('"') {
-            &stripped[..end]
-        } else {
-            trimmed.trim_matches('"')
+    let mut chars = trimmed.chars().peekable();
+    if let Some(quote @ ('"' | '\'')) = chars.peek().copied() {
+        chars.next();
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            if c == quote { break; }
+            if c == '\\' && chars.peek().is_some_and(|&next| next == quote || next == '\\') {
+                value.push(chars.next().unwrap());
+            } else {
+                value.push(c);
+            }
         }
-    } else if let Some(stripped) = trimmed.strip_prefix('\'') {
-        // Single-quoted: find matching close quote
-        if let Some(end) = stripped.find('\'') {
-            &stripped[..end]
-        } else {
-            trimmed.trim_matches('\'')
-        }
-    } else {
-        // Unquoted: strip inline comment
-        trimmed.split('#').next().unwrap_or(trimmed).trim()
-    };
+        return value;
+    }
+    let mut previous_space = false;
+    for (offset, c) in trimmed.char_indices() {
+        if c == '#' && previous_space { return trimmed[..offset].trim_end().to_string(); }
+        previous_space = c.is_whitespace();
+    }
+    trimmed.to_string()
+}
 
-    value_part.to_string()
+fn format_config_value(value: &str) -> Result<String, WtError> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(WtError::new("INVALID_INPUT", "Config values must fit on a single line"));
+    }
+    if value.contains(['"', '\'', '#', '=', '\\']) || value.contains(char::is_whitespace) {
+        return Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")));
+    }
+    Ok(value.to_string())
 }
 
 // ============================================================================
@@ -485,21 +487,7 @@ pub fn update_config_keys(
 
                 match &update.value {
                     Some(new_value) => {
-                        // Update the value, preserving export and uncommenting if needed
-                        let has_export = line.contains("export ");
-                        let prefix = if has_export { "export " } else { "" };
-                        
-                        // Quote the value if it contains spaces or special chars
-                        let formatted_value = if new_value.contains(' ') 
-                            || new_value.contains('#')
-                            || new_value.contains('=')
-                        {
-                            format!("\"{}\"", new_value)
-                        } else {
-                            new_value.clone()
-                        };
-                        
-                        *line = format!("{}{}={}", prefix, key, formatted_value);
+                        *line = format!("{}={}", key, format_config_value(new_value)?);
                     }
                     None => {
                         // Comment out the line if not already commented
@@ -518,15 +506,7 @@ pub fn update_config_keys(
     for update in updates {
         if !keys_updated.contains(&update.key) {
             if let Some(value) = &update.value {
-                let formatted_value = if value.contains(' ') 
-                    || value.contains('#')
-                    || value.contains('=')
-                {
-                    format!("\"{}\"", value)
-                } else {
-                    value.clone()
-                };
-                lines.push(format!("{}={}", update.key, formatted_value));
+                lines.push(format!("{}={}", update.key, format_config_value(value)?));
             }
         }
     }
@@ -659,6 +639,17 @@ DB_CREATE=true
     }
 
     #[test]
+    fn config_values_round_trip_hashes_quotes_and_backslashes() {
+        assert_eq!(parse_config_value("a#b  # comment"), "a#b");
+        assert_eq!(parse_config_value(r#""a\"b" # comment"#), r#"a"b"#);
+        let dir = tempfile::tempdir().unwrap();
+        let value = r#"a # b "quoted" \path"#;
+        let config = update_config_keys(ConfigLayer::Project, dir.path().to_str(), None,
+            &[ConfigKeyUpdate { key: "DEFAULT_EDITOR".into(), value: Some(value.into()) }]).unwrap();
+        assert_eq!(config.entries[0].value, value);
+    }
+
+    #[test]
     fn test_parse_config_quoted() {
         let content = r#"
 BRANCH_PATTERN="feature/$USER/$BRANCH"
@@ -675,9 +666,7 @@ SINGLE_QUOTED='value with spaces'
     fn test_parse_config_export() {
         let content = "export MY_VAR=value";
         let entries = parse_config_file(content);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].key, "MY_VAR");
-        assert_eq!(entries[0].value, "value");
+        assert!(entries.is_empty());
     }
 
     #[test]
