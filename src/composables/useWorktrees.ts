@@ -1,6 +1,8 @@
 import { ref } from 'vue';
 import { useWorktreeStore, useSettingsStore } from '../stores';
 import { useWt } from './useWt';
+import { ask } from '@tauri-apps/plugin-dialog';
+import { useToast } from './useToast';
 import { useNotifications } from './useNotifications';
 import { recordActivity } from './useActivity';
 import type {
@@ -109,6 +111,7 @@ export function useWorktrees() {
   const notifications = useNotifications();
   const settingsStore = useSettingsStore();
   const wt = useWt();
+  const { toast } = useToast();
 
   /**
    * Schedule a debounced rebuild of the system tray menu so its quick-switch
@@ -462,6 +465,10 @@ export function useWorktrees() {
     setWorktreeOperation(repo, branch, 'pulling');
     try {
       const result = await wt.pullWorktree(repo, branch);
+      if (result.conflicts) toast.warning(`${branch}: Conflicts detected during pull`);
+      else if (!result.success) toast.error(`${branch}: ${result.message || 'Pull failed'}`);
+      else if (result.already_up_to_date) toast.info(`${branch}: Already up to date`);
+      else toast.success(`${branch}: Pulled ${result.commits_pulled} commit${result.commits_pulled === 1 ? '' : 's'}`);
       recordActivity({ action: 'Pull', repo, target: branch, status: result.success && !result.conflicts ? 'succeeded' : 'failed', details: result.message });
       // Refresh the worktree list to update status
       await fetchWorktreesInternal(repo);
@@ -471,6 +478,7 @@ export function useWorktrees() {
       const wtError = wt.toWtError(error);
       recordActivity({ action: 'Pull', repo, target: branch, status: 'failed', details: wtError.message });
       store.setError(wtError);
+      toast.error(`${branch}: ${wtError.message}`);
       return null;
     } finally {
       setWorktreeOperation(repo, branch, 'idle');
@@ -482,9 +490,20 @@ export function useWorktrees() {
    * Returns the sync result on success, null on failure
    */
   async function syncWorktree(repo: string, branch: string): Promise<SyncResult | null> {
+    if (!branch) {
+      toast.warning('Select a branch to sync. This worktree has a detached HEAD.');
+      return null;
+    }
+    if (!await ask(`Rebase ${repo}/${branch} onto its base branch?`, {
+      title: 'Confirm sync', okLabel: 'Sync', cancelLabel: 'Cancel',
+    })) return null;
     setWorktreeOperation(repo, branch, 'syncing');
     try {
       const result = await wt.syncWorktree(repo, branch);
+      if (result.dirty) toast.warning(`${branch}: Uncommitted changes - commit or stash first`);
+      else if (result.conflicts) toast.error(`${branch}: Conflicts detected during rebase`);
+      else if (!result.success) toast.error(`${branch}: ${result.message || 'Sync failed'}`);
+      else toast.success(`${branch}: Synced with ${result.base}`);
       recordActivity({ action: `Sync onto ${result.base}`, repo, target: branch, status: result.success && !result.conflicts ? 'succeeded' : 'failed', details: result.message });
       // Refresh the worktree list to update status
       await fetchWorktreesInternal(repo);
@@ -494,6 +513,7 @@ export function useWorktrees() {
       const wtError = wt.toWtError(error);
       recordActivity({ action: 'Sync', repo, target: branch, status: 'failed', details: wtError.message });
       store.setError(wtError);
+      toast.error(`${branch}: ${wtError.message}`);
       return null;
     } finally {
       setWorktreeOperation(repo, branch, 'idle');

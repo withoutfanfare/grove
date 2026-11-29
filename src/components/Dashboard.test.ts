@@ -200,6 +200,30 @@ describe('Dashboard batch selection', () => {
     wrapper.unmount()
   })
 
+  it('reports palette pull conflicts and cancels an unconfirmed sync', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'demo', worktrees: 1 }])
+    store.selectRepository('demo')
+    const wt = { path: '/r/topic', branch: 'topic', dirty: false, ahead: 0, behind: 1, sha: 's' }
+    mockTauriInvoke.mockImplementation(async command => {
+      if (command === 'get_worktree_status' || command === 'list_worktrees') return [wt]
+      if (command === 'pull_worktree') return { success: false, conflicts: true, message: 'raw git output' }
+    })
+    const wrapper = mountWithList()
+    await flushPromises()
+    store.focusWorktree('topic')
+    await nextTick()
+    const commands = wrapper.findComponent({ name: 'CommandPalette' }).props('commands') as { id: string; action: () => void }[]
+    commands.find(c => c.id === 'pull-worktree')!.action()
+    await flushPromises()
+    expect(useToast().toasts.value.some(t => t.message.includes('Conflicts detected during pull'))).toBe(true)
+    vi.mocked(ask).mockResolvedValueOnce(false)
+    commands.find(c => c.id === 'sync-worktree')!.action()
+    await flushPromises()
+    expect(mockTauriInvoke.mock.calls.some(c => c[0] === 'sync_worktree')).toBe(false)
+    wrapper.unmount()
+  })
+
   function setUpBatchDelete(removeSelected: () => Promise<unknown>) {
     const store = useWorktreeStore()
     store.wtAvailable = true

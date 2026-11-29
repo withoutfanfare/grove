@@ -234,20 +234,7 @@ async function handlePull() {
   isLocalPulling.value = true
 
   try {
-    const result = await pullWorktree(props.repoName, props.worktree.branch || props.worktree.path)
-    if (result) {
-      const branchName = props.worktree.branch
-      if (!result.success) {
-        // Pull failed - show the error message
-        toast.error(`${branchName}: ${result.message || 'Pull failed'}`)
-      } else if (result.conflicts) {
-        toast.warning(`${branchName}: Conflicts detected during pull`)
-      } else if (result.already_up_to_date) {
-        toast.info(`${branchName}: Already up to date`)
-      } else {
-        toast.success(`${branchName}: Pulled ${result.commits_pulled} commit${result.commits_pulled === 1 ? '' : 's'}`)
-      }
-    }
+    await pullWorktree(props.repoName, props.worktree.branch || props.worktree.path)
   } finally {
     isLocalPulling.value = false
   }
@@ -259,19 +246,7 @@ async function handleSync() {
   isLocalSyncing.value = true
 
   try {
-    const result = await syncWorktree(props.repoName, props.worktree.branch)
-    if (result) {
-      const branchName = props.worktree.branch
-      if (result.dirty) {
-        toast.warning(`${branchName}: Uncommitted changes - commit or stash first`)
-      } else if (result.conflicts) {
-        toast.error(`${branchName}: Conflicts detected during rebase`)
-      } else if (result.success) {
-        toast.success(`${branchName}: Synced with ${result.base}`)
-      } else {
-        toast.error(`${branchName}: ${result.message}`)
-      }
-    }
+    await syncWorktree(props.repoName, props.worktree.branch)
   } finally {
     isLocalSyncing.value = false
   }
