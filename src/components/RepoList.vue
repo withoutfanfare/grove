@@ -11,7 +11,7 @@
 import { computed, ref, onMounted, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useWorktreeStore } from '../stores'
-import { useRepos, useWorktrees, useRecent, useListNavigation, useKeyboardShortcuts, useShortcutTooltip, useSearch, useToast, useWt } from '../composables'
+import { useRepos, useWorktrees, useRecent, useKeyboardShortcuts, useShortcutTooltip, useSearch, useToast, useWt } from '../composables'
 import { SIconButton, SListRow } from '@stuntrocket/ui'
 import { SkeletonList, Dropdown, DropdownItem } from './ui'
 import { SSkeleton } from '@stuntrocket/ui'
@@ -125,24 +125,15 @@ const activeTab = ref<TabType>('repos')
 // Track which repo is currently loading (for visual feedback)
 const loadingRepoName = ref<string | null>(null)
 
-// Keyboard navigation for repository list
-const {
-  focusedIndex: _focusedIndex,
-  navigateUp,
-  navigateDown,
-  selectIndex,
-  getCurrentItem,
-} = useListNavigation(() => filteredRepositories.value)
-
-// Update focused index when selected repo changes externally
-watch(selectedRepoName, (name) => {
-  if (name) {
-    const index = filteredRepositories.value.findIndex(r => r.name === name)
-    if (index !== -1) {
-      selectIndex(index)
-    }
-  }
-})
+function moveRepoFocus(event: KeyboardEvent, offset: number) {
+  const row = event.target
+  if (!(row instanceof HTMLElement) || !row.matches('[data-repo-row]')) return
+  const rows = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[data-repo-row][tabindex="0"]'))
+  const index = rows.indexOf(row)
+  if (index < 0) return
+  event.preventDefault()
+  rows[(index + offset + rows.length) % rows.length].focus()
+}
 
 // Handle quick select by number (1-9)
 function handleQuickSelect(index: number) {
@@ -154,21 +145,7 @@ function handleQuickSelect(index: number) {
   }
 }
 
-// Handle Enter key to select focused item
-function handleSelectFocused() {
-  if (activeTab.value === 'repos') {
-    const repo = getCurrentItem()
-    if (repo) {
-      handleSelectRepo(repo.name)
-    }
-  }
-}
-
-// Keyboard shortcuts for navigation
 useKeyboardShortcuts({
-  onNavigateUp: navigateUp,
-  onNavigateDown: navigateDown,
-  onSelectItem: handleSelectFocused,
   onQuickSelect: handleQuickSelect,
 })
 
@@ -486,7 +463,7 @@ onMounted(() => {
       <!-- Repository list -->
       <nav v-if="!loading && repositories.length > 0 && (filteredRepositories.length > 0 || !repoSearchQuery.trim())"
         class="flex-1 overflow-y-auto py-1.5 px-1.5"
-        aria-label="Repository list">
+        aria-label="Repository list" @keydown.up="moveRepoFocus($event, -1)" @keydown.down="moveRepoFocus($event, 1)">
 
         <!-- Grouped view (when groups exist) -->
         <template v-if="hasGroups">
@@ -548,7 +525,7 @@ onMounted(() => {
                 role="option"
                 :id="`repo-${repo.name}`"
                 :aria-selected="repo.name === selectedRepoName">
-                <SListRow
+                <SListRow data-repo-row
                   :selected="repo.name === selectedRepoName"
                   :disabled="loadingRepoName === repo.name"
                   :aria-label="`${repo.name}, ${repo.worktrees} worktree${repo.worktrees === 1 ? '' : 's'}`"
@@ -714,7 +691,7 @@ onMounted(() => {
               role="option"
               :id="`repo-${repo.name}`"
               :aria-selected="repo.name === selectedRepoName">
-              <SListRow
+              <SListRow data-repo-row
                 :selected="repo.name === selectedRepoName"
                 :disabled="loadingRepoName === repo.name"
                 :aria-label="`${repo.name}, ${repo.worktrees} worktree${repo.worktrees === 1 ? '' : 's'}`"

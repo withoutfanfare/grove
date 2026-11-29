@@ -80,6 +80,7 @@ function handleClickOutside(event: MouseEvent) {
 
 function handleEscape(event: KeyboardEvent) {
   if (event.key === 'Escape' && isOpen.value) {
+    event.preventDefault()
     close()
   }
 }

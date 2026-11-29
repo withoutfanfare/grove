@@ -9,6 +9,15 @@ describe('useWorktreeStore', () => {
     setActivePinia(createPinia())
   })
 
+  it('retains selected worktrees when selecting the active repository again', () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'repo', worktrees: 1 }])
+    store.selectRepository('repo')
+    store.setSelection(['/fixtures/feature'])
+    store.selectRepository('repo')
+    expect([...store.selectedPaths]).toEqual(['/fixtures/feature'])
+  })
+
   describe('initial state', () => {
     it('should have empty repositories', () => {
       const store = useWorktreeStore()

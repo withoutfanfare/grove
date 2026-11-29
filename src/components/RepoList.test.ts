@@ -9,6 +9,7 @@ import { useToast } from '@/composables/useToast'
 
 function mountRepoList() {
   return mount(RepoList, {
+    attachTo: document.body,
     props: { width: 300 },
     global: {
       stubs: {
@@ -19,7 +20,6 @@ function mountRepoList() {
         IconButton: true,
         SkeletonList: true,
         Skeleton: true,
-        SListRow: true,
         SIconButton: true,
         SSkeleton: true,
       },
@@ -63,12 +63,13 @@ describe('RepoList keyboard navigation (filtered/sorted)', () => {
     const wrapper = mountRepoList()
     await nextTick()
 
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
-    await nextTick()
-
-    // SListRow is stubbed so we verify repo list items rendered (3 items sorted)
-    const listItems = wrapper.findAll('li.relative')
-    expect(listItems.length).toBe(3)
+    const rows = wrapper.findAll<HTMLElement>('li[role="option"] > [role="button"]')
+    rows[0].element.focus()
+    await rows[0].trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(rows[1].element)
+    await rows[1].trigger('keydown', { key: 'Enter' })
+    expect(store.selectedRepoName).toBe('bravo')
+    wrapper.unmount()
   })
 
   it('keeps a slow backend fetch pending instead of reporting an independent timeout', async () => {

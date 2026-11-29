@@ -304,6 +304,10 @@ describe('Dashboard batch selection', () => {
     await nextTick()
 
     expect(wrapper.find('[data-testid="batch-delete-dialog"]').attributes('data-open')).toBe('true')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="batch-delete-dialog"]').attributes('data-open')).toBe('false')
+    expect([...store.selectedPaths]).toEqual(['/r/a'])
     wrapper.unmount()
   })
 

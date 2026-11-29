@@ -164,6 +164,7 @@ export const useWorktreeStore = defineStore('worktrees', () => {
   }
 
   function selectRepository(name: string) {
+    if (name === selectedRepoName.value) return;
     if (repositories.value.some((r) => r.name === name)) {
       selectedRepoName.value = name;
       // Clear any focused branch when switching repos

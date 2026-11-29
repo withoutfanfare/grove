@@ -802,6 +802,12 @@ function closeAllModals() {
     showCommandPalette.value = false
   } else if (showProgressPanel.value) {
     handleProgressPanelClose()
+  } else if (showBatchDeleteDialog.value) {
+    showBatchDeleteDialog.value = false
+  } else if (showPruneDialog.value) {
+    showPruneDialog.value = false
+  } else if (showActivityPanel.value) {
+    showActivityPanel.value = false
   } else if (showHealthPanel.value) {
     showHealthPanel.value = false
   } else if (showServicesPanel.value) {
