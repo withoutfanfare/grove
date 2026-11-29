@@ -363,8 +363,29 @@ fn rebuild_tray_menu(app: &AppHandle) {
 }
 
 
+fn badge_title(count: u32) -> Option<String> {
+    (count > 0).then(|| count.to_string())
+}
+
+#[tauri::command]
+pub fn set_tray_badge(app: AppHandle, count: u32) -> Result<(), crate::types::WtError> {
+    let tray = TRAY_ID.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .and_then(|id| app.tray_by_id(&tauri::tray::TrayIconId(id.clone())))
+        .ok_or_else(|| crate::types::WtError::new("TRAY_ERROR", "Menu bar icon is unavailable"))?;
+    #[cfg(not(target_os = "windows"))]
+    tray.set_title(badge_title(count)).map_err(|e| crate::types::WtError::new("TRAY_ERROR", e.to_string()))?;
+    let tip = if count == 0 { "Grove".to_string() } else { format!("Grove — {count} worktrees need attention") };
+    tray.set_tooltip(Some(tip)).map_err(|e| crate::types::WtError::new("TRAY_ERROR", e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attention_count_shows_and_clears_the_menu_bar_title() {
+        assert_eq!(super::badge_title(3).as_deref(), Some("3"));
+        assert_eq!(super::badge_title(0), None);
+    }
+
     #[test]
     fn detached_menu_rows_focus_their_individual_paths() {
         for path in ["/fixture/one", "/fixture/two"] {

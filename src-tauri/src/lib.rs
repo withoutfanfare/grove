@@ -223,6 +223,7 @@ pub fn run() {
             set_hook_executable,
             // System tray
             refresh_tray_menu,
+            tray::set_tray_badge,
             // Context menus
             show_worktree_context_menu,
             // Auto-updater
