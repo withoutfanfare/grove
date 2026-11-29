@@ -2184,7 +2184,7 @@ fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
             };
             report.push_str(&format!(
                 "- {} **{}**: {} ({})\n",
-                severity_icon, issue.severity, issue.message, health_label(&issue.worktree, issue.path.as_deref())
+                severity_icon, issue.severity, issue.message, health_label(&issue.worktree, issue.path.as_deref()).replace(['\r', '\n'], " ")
             ));
         }
     }
@@ -2423,16 +2423,17 @@ mod tests {
         let health: HealthResult = serde_json::from_value(serde_json::json!({
             "repo":"repo","overall_grade":"?","overall_score":65,"score":null,"worktree_count":1,
             "summary":{"healthy":0,"warning":1,"critical":0},
-            "issues":[{"severity":"warning","worktree":"(detached)","path":"/fixture/one","message":"Check base"}],
+            "issues":[{"severity":"warning","worktree":"(detached)","path":"/fixture/one\n# split","message":"Check base"}],
             "worktrees":[{"branch":"(detached)","path":"/fixture/one","grade":"?","score":0,"issues":[]}]
         })).unwrap();
         let report = format_health_report(&health, "repo");
         assert!(!report.contains("65%"));
         assert!(report.contains("/fixture/one"));
         assert!(!report.contains("| ? | 0 |"));
+        assert!(report.contains("(/fixture/one # split)"));
         let json = serde_json::to_value(&health).unwrap();
         assert_eq!(json["worktrees"][0]["path"], "/fixture/one");
-        assert_eq!(json["issues"][0]["path"], "/fixture/one");
+        assert_eq!(json["issues"][0]["path"], "/fixture/one\n# split");
         assert!(json.get("score").unwrap().is_null());
     }
 

@@ -288,16 +288,7 @@ fn open_in_editor_blocking(
                 editor_cmd,
                 validated_path.display()
             );
-            Command::new("osascript")
-                .args(["-e", &script])
-                .status()
-                .map_err(|e| {
-                    WtError::new(
-                        "OPEN_FAILED",
-                        format!("Failed to open in {}: {}", editor_cmd, e),
-                    )
-                })?;
-            return Ok(());
+            return launch_application(Command::new("osascript").args(["-e", &script]));
         }
 
         // Handle custom editor path
@@ -2029,6 +2020,8 @@ struct WorktreeMenu {
     repo: String,
     branch: String,
     path: Option<String>,
+    /// The path as the card shows it: copying needs no validation or symlink resolution.
+    copy_path: String,
     url: Option<String>,
 }
 
@@ -2057,12 +2050,13 @@ pub async fn show_worktree_context_menu(
         message: "Main window not found".to_string(),
     })?;
 
-    // A missing checkout or unusable URL still gets Pull, Delete and Copy Branch Name; only their own actions need them.
-    let path = validate_path(&path).ok().map(|p| p.to_string_lossy().into_owned());
+    // A missing checkout or unusable URL still gets Pull, Delete and the Copy actions; only their own actions need them.
+    let copy_path = path;
+    let path = validate_path(&copy_path).ok().map(|p| p.to_string_lossy().into_owned());
     let url = url.filter(|url| validate_url(url).is_ok());
     let id = uuid::Uuid::new_v4().to_string();
     let menu = build_worktree_context_menu(&app, &id, path.is_some(), url.as_deref()).map_err(|e| WtError::new("MENU_ERROR", e.to_string()))?;
-    *WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorktreeMenu { id, repo: repo_name, branch, path, url });
+    *WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorktreeMenu { id, repo: repo_name, branch, path, copy_path, url });
 
     webview_window.popup_menu(&menu).map_err(|e| WtError {
         code: "MENU_ERROR".to_string(),
@@ -2074,7 +2068,7 @@ pub async fn show_worktree_context_menu(
 
 pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
     let Some((menu_id, action)) = event.id.0.split_once(':') else { return };
-    let Some(WorktreeMenu { repo, branch: br, path: p, url: u, .. }) =
+    let Some(WorktreeMenu { repo, branch: br, path: p, copy_path, url: u, .. }) =
         take_worktree_menu(&mut WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()), menu_id) else { return };
     match action {
         "ctx_open_editor" => if let Some(p) = &p {
@@ -2092,10 +2086,10 @@ pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::m
                 let _ = std::process::Command::new("open").arg(url).spawn();
             }
         }
-        "ctx_copy_path" => if let Some(p) = &p {
+        "ctx_copy_path" => {
             let _ = app.emit("context_menu_action", serde_json::json!({
                 "action": "copy_path",
-                "value": &p,
+                "value": &copy_path,
             }));
         }
         "ctx_copy_branch" => {
@@ -2156,10 +2150,8 @@ fn build_worktree_context_menu(
     builder = builder.item(&sep1);
 
     // Copy actions
-    if has_path {
-        let copy_path = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_path"), "Copy Path").build(app)?;
-        builder = builder.item(&copy_path);
-    }
+    let copy_path = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_path"), "Copy Path").build(app)?;
+    builder = builder.item(&copy_path);
     let copy_branch = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_branch"), "Copy Branch Name").build(app)?;
     builder = builder.item(&copy_branch);
 
@@ -2200,7 +2192,7 @@ mod tests {
 
     #[test]
     fn popup_actions_only_consume_the_current_menu_once() {
-        let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:Some("/fixture/topic".into()), url:None });
+        let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:Some("/fixture/topic".into()), copy_path:"/fixture/topic".into(), url:None });
         assert!(take_worktree_menu(&mut slot, "old").is_none());
         assert_eq!(take_worktree_menu(&mut slot, "current").unwrap().branch, "topic");
         assert!(take_worktree_menu(&mut slot, "current").is_none());

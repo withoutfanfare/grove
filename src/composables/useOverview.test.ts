@@ -206,6 +206,32 @@ describe('useOverview', () => {
     expect(useOverviewStore().snapshots.demo.worktrees.map(w => w.branch)).toEqual(['main', 'added'])
   })
 
+  it('shares one forced follow-up between forced refreshes that arrive during a run', async () => {
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockCommands({ demo: [makeWorktree()] })
+    const first = useOverview().refreshAll()
+    const repeats = [1, 2, 3].map(() => useOverview().refreshAll({ force: true }))
+    await Promise.all([first, ...repeats])
+    expect(mockTauriInvoke.mock.calls.filter(call => call[0] === 'list_worktrees')).toHaveLength(2)
+    expect(healthCallCount()).toBe(2)
+  })
+
+  it('drops a queued listing when the cache resets before a worker frees up', async () => {
+    const worktreeStore = useWorktreeStore()
+    const names = ['a', 'b', 'c', 'd']
+    worktreeStore.setRepositories(names.map(name => ({ name, worktrees: 1 })))
+    const releases: Array<() => void> = []
+    mockTauriInvoke.mockImplementation((command: string) => command === 'list_worktrees'
+      ? new Promise(resolve => { releases.push(() => resolve([makeWorktree()])) })
+      : Promise.resolve(undefined))
+    const pending = useOverview().refreshRepos(names)
+    worktreeStore.reset()
+    releases.forEach(release => release())
+    await pending
+    expect(releases).toHaveLength(3)
+    expect(useOverviewStore().snapshots.d).toBeUndefined()
+  })
+
   it('refreshRepos only re-fetches the given repos', async () => {
     const worktreeStore = useWorktreeStore()
     worktreeStore.setRepositories([

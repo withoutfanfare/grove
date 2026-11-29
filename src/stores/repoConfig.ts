@@ -65,9 +65,9 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
     }
   }
 
-  /** A global or project edit can change any repository's rules: re-read the ones already cached. */
+  /** A global or project edit can change any repository's rules: re-read every one read so far, including failed or in-flight reads. */
   async function reloadProtectedBranches(): Promise<void> {
-    await Promise.all(Object.keys(protectedBranches.value).map(async (repoName) => {
+    await Promise.all([...new Set([...Object.keys(protectedBranches.value), ...latestByRepo.keys()])].map(async (repoName) => {
       const token = {};
       latestByRepo.set(repoName, token);
       const config = await invoke<Config>('get_config', { repoName }).catch(() => undefined);
@@ -151,6 +151,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
         updates,
       });
       openFile.value = contents;
+      if (layer !== 'repo') await reloadProtectedBranches();
       // Also refresh the effective config (with repo context for proper resolution)
       await loadEffectiveConfig(repoName);
       return contents;

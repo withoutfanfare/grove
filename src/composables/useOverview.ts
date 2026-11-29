@@ -5,6 +5,7 @@ import { useWt } from './useWt';
 const CHEAP_TIER_CONCURRENCY = 3;
 const fullRuns = new WeakMap<ReturnType<typeof useOverviewStore>, Promise<void>>();
 const followUps = new WeakMap<ReturnType<typeof useOverviewStore>, Promise<void>>();
+const forcedFollowUps = new WeakSet<ReturnType<typeof useOverviewStore>>();
 const latestCheap = new Map<string, symbol>();
 const latestExpensive = new Map<string, symbol>();
 
@@ -42,11 +43,13 @@ export function useOverview() {
 
   /** Cheap tier: refresh worktree lists, updating the store per repo */
   async function refreshCheap(repoNames: string[]): Promise<void> {
+    // Captured when queued: a reset while a repository waits for a worker must drop it.
+    const cache = worktreeStore.cacheGeneration;
     await runWithConcurrency(repoNames, CHEAP_TIER_CONCURRENCY, async (repo) => {
+      if (cache !== worktreeStore.cacheGeneration) return;
       const current = Symbol();
       latestCheap.set(repo, current);
       const generation = worktreeStore.removalGenerations[repo] ?? 0;
-      const cache = worktreeStore.cacheGeneration;
       const superseded = () => latestCheap.get(repo) !== current || cache !== worktreeStore.cacheGeneration
         || generation !== (worktreeStore.removalGenerations[repo] ?? 0);
       // Stamp the snapshot with when the read began, so the tray can compare it with newer reads.
@@ -65,9 +68,10 @@ export function useOverview() {
 
   /** Expensive tier: health + disk usage, staggered and throttled */
   async function refreshExpensive(repoNames: string[], force = false): Promise<void> {
+    const cache = worktreeStore.cacheGeneration;
     for (const repo of repoNames) {
+      if (cache !== worktreeStore.cacheGeneration) return;
       const generation = worktreeStore.removalGenerations[repo] ?? 0;
-      const cache = worktreeStore.cacheGeneration;
       const now = Date.now();
       if (!force && !overviewStore.shouldRefreshExpensive(repo, now)) continue;
       // Skip repos whose cheap tier failed — health would fail the same way
@@ -109,15 +113,15 @@ export function useOverview() {
   async function refreshAll(opts?: { force?: boolean }): Promise<void> {
     const pending = fullRuns.get(overviewStore);
     if (pending) {
-      if (opts?.force) {
-        await pending;
-        await refreshAll(opts);
-        return;
-      }
-      // The active run may have listed a repository before this request: share one follow-up run.
+      // The active run may have listed a repository before this request: share one follow-up run,
+      // forced if any caller asked for it.
+      if (opts?.force) forcedFollowUps.add(overviewStore);
       let next = followUps.get(overviewStore);
       if (!next) {
-        next = pending.then(() => { followUps.delete(overviewStore); return refreshAll(); });
+        next = pending.then(() => {
+          followUps.delete(overviewStore);
+          return refreshAll({ force: forcedFollowUps.delete(overviewStore) });
+        });
         followUps.set(overviewStore, next);
       }
       return next;
