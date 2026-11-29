@@ -43,8 +43,7 @@ For development with hot reload, run `npm run tauri dev` instead of `npm run tau
 Register a repository with the CLI, then open Grove:
 
 ```bash
-cd /path/to/your/repo
-grove setup
+grove register /path/to/your/repo
 ```
 
 Grove finds every repository registered with `grove` and lists its worktrees in the sidebar.

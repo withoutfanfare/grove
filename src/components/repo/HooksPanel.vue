@@ -254,9 +254,12 @@ async function createHook() {
 set -e
 
 # Available environment variables:
-# - WT_REPO_NAME: Repository name
-# - WT_BRANCH: Branch name
-# - WT_PATH: Worktree path
+# - GROVE_REPO: Repository name
+# - GROVE_BRANCH: Branch name
+# - GROVE_BRANCH_SLUG: Branch name made safe for folders and URLs
+# - GROVE_PATH: Worktree path
+# - GROVE_URL: Site URL
+# - GROVE_DB_NAME: Database name
 
 echo "Running ${newHookEvent.value} hook..."
 

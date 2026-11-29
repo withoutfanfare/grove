@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Lock Worktree and Unlock Worktree in a worktree card's menu. Unlocking asks for confirmation.
+- A Locked badge on locked worktrees, with the reason shown on hover. Delete is disabled for a locked worktree, and locked worktrees cannot be ticked for batch delete.
+
+### Changed
+
+- The Mismatch badge now means the branch has been switched since the folder was made. A short custom folder name is no longer a mismatch.
+
+### Fixed
+
+- The Help page and the starter hook template now list the real hook variables (`GROVE_REPO`, `GROVE_BRANCH`, `GROVE_PATH` and so on) instead of the old `WT_*` names, and describe the real hook and config locations.
+
 ## [0.4.11] - 10 November 2026
 
 ### Fixed

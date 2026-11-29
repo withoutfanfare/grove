@@ -1,6 +1,6 @@
 # Grove Documentation
 
-Grove is a Tauri 2.0 desktop application providing a graphical interface for the `wt` git worktree manager CLI. It is designed for developers who manage multiple worktrees across one or more repositories and want a fast, keyboard-friendly native experience on macOS.
+Grove is a Tauri 2.0 desktop application providing a graphical interface for the `grove` git worktree manager CLI. It is designed for developers who manage multiple worktrees across one or more repositories and want a fast, keyboard-friendly native experience on macOS.
 
 ---
 
@@ -22,7 +22,7 @@ Grove is a Tauri 2.0 desktop application providing a graphical interface for the
 | [Architecture](developers/architecture.md) | System architecture, data flow, and component design |
 | [Building](developers/building.md) | Build process, distribution, and code signing |
 | [Testing](developers/testing.md) | Test infrastructure using Vitest and Cargo test |
-| [Sidecar](developers/sidecar.md) | Bundling the `wt` CLI as a Tauri sidecar binary |
+| [Sidecar](developers/sidecar.md) | Bundling the `grove` CLI as a Tauri sidecar binary |
 | [Security](developers/security.md) | Threat model, input validation, and CSP configuration |
 
 ---
@@ -31,7 +31,7 @@ Grove is a Tauri 2.0 desktop application providing a graphical interface for the
 
 | Document | Description |
 |---|---|
-| [JSON API Specification](api/json-api-spec.md) | `wt` CLI JSON output format and API contract |
+| [JSON API Specification](api/json-api-spec.md) | `grove` CLI JSON output format and API contract |
 
 ---
 

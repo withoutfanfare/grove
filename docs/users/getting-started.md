@@ -7,42 +7,21 @@ Before using the Grove Worktree Manager app, you need:
 1. **At least one repository** - Set up a repository with `grove`:
    ```bash
    # Register an existing git repository
-   cd /path/to/your/repo
-   grove setup
+   grove register /path/to/your/repo
    ```
 
 The `grove` CLI is bundled with the app - no separate installation required.
 
 ## Installation
 
-### macOS
+Grove is a macOS app. There are no published releases yet, so build it from
+source: see the [README](../../README.md#install-and-run) or
+[building](../developers/building.md). Open the resulting `.dmg`, drag the app
+to Applications, and on first launch allow it in System Settings > Privacy &
+Security if macOS asks.
 
-1. Download the `.dmg` file for your architecture:
-   - Apple Silicon (M1/M2/M3): `*_aarch64.dmg`
-   - Intel: `*_x64.dmg`
-
-2. Open the DMG and drag the app to Applications
-
-3. On first launch, you may need to allow the app in System Settings > Privacy & Security
-
-### Windows
-
-1. Download the `.msi` installer
-2. Run the installer and follow the prompts
-3. Launch from the Start Menu
-
-### Linux
-
-**Debian/Ubuntu:**
-```bash
-sudo dpkg -i grove_*.deb
-```
-
-**AppImage:**
-```bash
-chmod +x grove_*.AppImage
-./grove_*.AppImage
-```
+The Tauri bundle is configured with `"targets": "all"`, but only macOS is
+documented and supported.
 
 ## First Run
 
@@ -90,9 +69,9 @@ The bundled grove CLI failed to start. This is rare but can happen if:
 
 If the sidebar is empty:
 
-1. **Register repositories** - Use `wt setup` in each repo you want to manage
+1. **Register repositories** - Run `grove register <path>` for each repo you want to manage
 
-2. **Check wt directly** - Run `wt repos` to see registered repositories
+2. **Check grove directly** - Run `grove repos` to see registered repositories
 
 3. **Refresh** - Click the refresh button in the app header
 
@@ -106,8 +85,8 @@ If "Open in Code" or other actions fail:
 
 ## Getting Help
 
-- **CLI Help**: `wt help` or `wt <command> --help`
-- **In-App Help**: Press `?` or `Cmd+/` to open the help modal
+- **CLI Help**: `grove help` or `grove <command> --help`
+- **In-App Help**: Press `?` to open the help modal
 - **Documentation**: See the [Features Guide](features.md)
 - **Logs**: Check `~/Library/Logs/Grove/` (macOS) for diagnostic information
 - **Issues**: Report bugs on GitHub
