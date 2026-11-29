@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::types::WtError;
@@ -262,18 +262,25 @@ pub fn write_text_file_atomic(
     if backup && path.exists() {
         let backup_path = path.with_extension(format!(
             "{}.bak",
-            chrono::Utc::now().format("%Y%m%d_%H%M%S")
+            chrono::Utc::now().format("%Y%m%d_%H%M%S_%9f")
         ));
-        fs::copy(path, &backup_path).map_err(|e| {
+        let copy = || -> std::io::Result<()> {
+            let mut original = fs::File::open(path)?;
+            let mut backup = fs::OpenOptions::new().create_new(true).write(true)
+                .mode(0o600).open(&backup_path)?;
+            std::io::copy(&mut original, &mut backup)?;
+            backup.sync_all()
+        };
+        copy().map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to create backup: {}", e))
         })?;
     }
 
     // Write to temporary file in the same directory
-    let temp_path = path.with_extension("tmp");
+    let temp_path = path.with_file_name(format!(".grove-{}.tmp", uuid::Uuid::new_v4()));
     
     {
-        let mut file = fs::File::create(&temp_path).map_err(|e| {
+        let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp_path).map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to create temp file: {}", e))
         })?;
 
@@ -446,6 +453,19 @@ pub fn validate_hook_filename(name: &str, is_d_script: bool) -> Result<(), WtErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_backup_preserves_previous_contents_without_execute_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("01-setup.sh");
+        write_text_file_atomic(&hook, "original", 0o755, false).unwrap();
+        write_text_file_atomic(&hook, "edited", 0o755, true).unwrap();
+        let backup = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "bak")).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
+        assert_eq!(fs::metadata(backup).unwrap().permissions().mode() & 0o111, 0);
+        assert_ne!(fs::metadata(hook).unwrap().permissions().mode() & 0o111, 0);
+    }
 
     #[test]
     fn test_validate_no_shell_metachars() {
