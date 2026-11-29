@@ -71,6 +71,10 @@ export interface Worktree {
   behind: number | null;
   /** Whether there's a branch mismatch */
   mismatch?: boolean;
+  /** Whether Git has the worktree locked (`grove lock`); removal is refused until unlocked */
+  locked?: boolean;
+  /** Why it was locked (empty when no reason was given) */
+  lock_reason?: string | null;
   /** Health grade (A, B, C, D, F) */
   health_grade?: string;
   /** Health score (0-100) */
@@ -267,6 +271,19 @@ export interface PullResult {
   commits_pulled: number;
   /** Output message from git */
   message: string;
+}
+
+/**
+ * Result from `grove lock` / `grove unlock`
+ */
+export interface WorktreeLockResult {
+  success: boolean;
+  repo: string;
+  branch: string;
+  path: string;
+  /** The worktree's lock state after the command */
+  locked: boolean;
+  lock_reason: string;
 }
 
 /**

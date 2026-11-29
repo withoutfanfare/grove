@@ -29,6 +29,7 @@ export function useWorktreeSelection() {
 
   /** Reason a worktree cannot be batch-selected, or null if it can. */
   function unselectableReason(wt: Worktree, repo = store.selectedRepoName): string | null {
+    if (wt.locked) return 'Locked - unlock it to delete'
     if (!wt.branch) return null
     const patterns = repo ? repoConfig.protectedBranches[repo] : undefined
     if (!patterns) return 'Branch protection unavailable'

@@ -527,6 +527,34 @@ export function useWorktrees() {
     }
   }
 
+  /**
+   * Lock a worktree so nothing removes it by mistake, or unlock it (after asking).
+   */
+  async function setWorktreeLock(repo: string, branch: string, locked: boolean): Promise<boolean> {
+    if (!branch) {
+      toast.warning('Only a worktree on a branch can be locked from here.');
+      return false;
+    }
+    if (!locked) {
+      const confirmed = await ask(`Unlock ${repo}/${branch}? It can then be deleted again.`, {
+        title: 'Unlock worktree', okLabel: 'Unlock', cancelLabel: 'Cancel',
+      }).catch(() => false);
+      if (!confirmed) return false;
+    }
+    try {
+      const result = await wt.setWorktreeLock(repo, branch, locked);
+      toast.success(`${branch}: ${result.locked ? 'Locked - it cannot be deleted until you unlock it' : 'Unlocked'}`);
+      recordActivity({ action: locked ? 'Lock' : 'Unlock', repo, target: branch, status: 'succeeded' });
+      await fetchWorktreesInternal(repo);
+      return true;
+    } catch (error) {
+      const wtError = wt.toWtError(error);
+      recordActivity({ action: locked ? 'Lock' : 'Unlock', repo, target: branch, status: 'failed', details: wtError.message });
+      toast.error(`${branch}: ${wtError.message}`);
+      return false;
+    }
+  }
+
   // ============================================================================
   // Phase 3: Branches, Health, Prune, Pull-All
   // ============================================================================
@@ -724,6 +752,7 @@ export function useWorktrees() {
     reconcileRemovedTargets,
     pullWorktree,
     syncWorktree,
+    setWorktreeLock,
     // Phase 3: Branches, Health, Prune, Pull-All
     listBranches,
     getRepoHealth,

@@ -105,6 +105,12 @@ pub struct Worktree {
     /// Whether there's a branch mismatch
     #[serde(default)]
     pub mismatch: bool,
+    /// Whether Git has the worktree locked (`grove lock`); removal is refused until unlocked
+    #[serde(default)]
+    pub locked: bool,
+    /// Why it was locked (empty when no reason was given)
+    #[serde(default)]
+    pub lock_reason: Option<String>,
     /// Health grade (A, B, C, D, F) (H15: now a proper enum)
     #[serde(default)]
     pub health_grade: Option<HealthGrade>,
@@ -261,6 +267,19 @@ pub struct PullResult {
     pub commits_pulled: u32,
     /// Output message from git
     pub message: String,
+}
+
+/// Result from `grove lock|unlock <repo> <branch> --json`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeLockResult {
+    pub success: bool,
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+    /// The worktree's lock state after the command
+    pub locked: bool,
+    #[serde(default)]
+    pub lock_reason: String,
 }
 
 /// Result from `wt sync <repo> <branch> --json`

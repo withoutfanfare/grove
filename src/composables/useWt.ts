@@ -12,6 +12,7 @@ import type {
   RemoveWorktreeOptions,
   PullResult,
   SyncResult,
+  WorktreeLockResult,
   RecentWorktree,
   BranchesResult,
   HealthResult,
@@ -440,6 +441,15 @@ export function useWt() {
   /**
    * Unlock a repository (remove stale lock files)
    */
+  async function setWorktreeLock(
+    repo: string,
+    branch: string,
+    locked: boolean,
+    reason?: string
+  ): Promise<WorktreeLockResult> {
+    return await invoke<WorktreeLockResult>('set_worktree_lock', { repo, branch, locked, reason: reason ?? null });
+  }
+
   async function unlockRepository(repoName: string): Promise<UnlockResult> {
     return await invoke<UnlockResult>('unlock_repository', { repoName });
   }
@@ -663,6 +673,7 @@ export function useWt() {
     cloneRepository,
     repairRepository,
     unlockRepository,
+    setWorktreeLock,
     openConfig,
     readConfigFile,
     updateConfigKeys,

@@ -37,7 +37,7 @@ use commands::{
     repair_repository, resume_operation, run_service_action, set_hook_executable,
     show_worktree_context_menu,
     start_watching, stop_watching,
-    switch_service_worktree, sync_worktree, unlock_repository, update_config_keys,
+    set_worktree_lock, switch_service_worktree, sync_worktree, unlock_repository, update_config_keys,
     write_config_file, write_hook,
 };
 
@@ -180,6 +180,7 @@ pub fn run() {
             clone_repository,
             repair_repository,
             unlock_repository,
+            set_worktree_lock,
             generate_report,
             save_report_to_desktop,
             derive_repo_name,

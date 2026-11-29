@@ -296,3 +296,50 @@ describe('WorktreeCard diagnostics freshness', () => {
     wrapper.unmount()
   })
 })
+
+describe('WorktreeCard locked worktrees', () => {
+  const lockedWt: Worktree = {
+    path: '/repos/grove/events',
+    branch: 'events-handover',
+    sha: 'abc1234',
+    dirty: false,
+    ahead: 0,
+    behind: 0,
+    locked: true,
+    lock_reason: 'Events work still to finish',
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    resetWorktreeDiagnosticsForTests()
+    resetTauriMocks()
+    mockTauriInvoke.mockResolvedValue(undefined)
+    useRepoConfigStore().protectedBranches.grove = ['main']
+  })
+
+  function mountLocked(wt: Worktree = lockedWt) {
+    return mount(WorktreeCard, {
+      props: { worktree: wt, repoName: 'grove' },
+      global: { stubs: { Dropdown: false, DropdownItem: false, WorktreeDetailsPanel: true } },
+    })
+  }
+
+  it('shows a Locked badge carrying the reason', () => {
+    const badge = mountLocked().get('[data-testid="locked-badge"]')
+    expect(badge.text()).toBe('Locked')
+    expect(badge.attributes('title')).toContain('Events work still to finish')
+  })
+
+  it('shows no Locked badge on an unlocked worktree', () => {
+    const wrapper = mountLocked({ ...lockedWt, locked: false, lock_reason: '' })
+    expect(wrapper.find('[data-testid="locked-badge"]').exists()).toBe(false)
+  })
+
+  it('cannot be ticked for batch delete', async () => {
+    const wrapper = mountLocked()
+    const box = wrapper.find('[data-testid="wt-select"]')
+    expect(box.attributes('disabled')).toBeDefined()
+    await box.trigger('click')
+    expect(wrapper.emitted('toggle-select')).toBeFalsy()
+  })
+})

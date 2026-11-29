@@ -142,7 +142,7 @@ const hasAnyBadge = computed(
       v-if="showMismatch"
       variant="error"
       class="!border-transparent gap-1 compact-badge"
-      title="The directory name does not match the branch name. This may cause confusion when navigating between worktrees."
+      title="This folder was made for a different branch: its branch has been switched since it was created. The folder name and the branch it holds no longer agree."
       role="status"
       aria-label="Directory name mismatch"
     >

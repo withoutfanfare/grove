@@ -35,7 +35,7 @@ const emit = defineEmits<{
   'toggle-select': [payload: { path: string; shift: boolean }]
 }>()
 
-const { openInEditor, openInGitClient, openInTerminal, openInBrowser, openInFinder, openAll, pullWorktree, syncWorktree, getWorktreeOperation, isWorktreeBusy } = useWorktrees()
+const { openInEditor, openInGitClient, openInTerminal, openInBrowser, openInFinder, openAll, pullWorktree, syncWorktree, setWorktreeLock, getWorktreeOperation, isWorktreeBusy } = useWorktrees()
 const { toast } = useToast()
 const diagnostics = useWorktreeDiagnostics()
 const settingsStore = useSettingsStore()
@@ -248,7 +248,20 @@ async function handleSync() {
   }
 }
 
+const isLocked = computed(() => props.worktree.locked === true)
+const lockTitle = computed(() =>
+  `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it.`
+)
+
+function handleToggleLock() {
+  void setWorktreeLock(props.repoName, props.worktree.branch, !isLocked.value)
+}
+
 function handleDelete() {
+  if (isLocked.value) {
+    toast.warning(`${props.worktree.branch || props.worktree.path} is locked. Unlock it first if you really mean to delete it.`)
+    return
+  }
   emit('delete', props.worktree)
 }
 
@@ -402,6 +415,18 @@ async function handleOpenAll() {
 
           <!-- Phase 2: Status badges (MERGED, STALE, MISMATCH) -->
           <WorktreeStatusBadges :merged="worktree.merged" :stale="worktree.stale" :mismatch="hasMismatch" />
+
+          <!-- Locked worktree badge (grove lock) -->
+          <SBadge v-if="isLocked"
+            variant="info"
+            class="!border-transparent gap-1 compact-badge"
+            data-testid="locked-badge"
+            :title="lockTitle">
+            <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+            </svg>
+            Locked
+          </SBadge>
 
           <!-- Protected branch badge -->
           <SBadge v-if="isProtectedBranch"
@@ -610,8 +635,17 @@ async function handleOpenAll() {
             <!-- Divider -->
             <SDivider />
 
+            <!-- Lock: stops Grove deleting this worktree by mistake -->
+            <DropdownItem v-if="worktree.branch" :disabled="isBusy" @click="() => { handleToggleLock(); close() }">
+              <svg class="w-4 h-4 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path v-if="isLocked" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z" />
+                <path v-else stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+              </svg>
+              {{ isLocked ? 'Unlock Worktree' : 'Lock Worktree' }}
+            </DropdownItem>
+
             <!-- Danger zone -->
-            <DropdownItem danger :disabled="isBusy" @click="() => { handleDelete(); close() }">
+            <DropdownItem danger :disabled="isBusy || isLocked" :title="isLocked ? lockTitle : undefined" @click="() => { handleDelete(); close() }">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>

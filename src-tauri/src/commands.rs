@@ -14,7 +14,7 @@ use crate::types::{
     BranchesResult, ChangesResult, CloneResult, Config, CreateWorktreeResponse, HealthResult,
     LogResult, PrBranchInfo, PruneResult, PullAllResult, PullResult, RecentWorktree,
     RemoveSelectedResult, RemoveWorktreeResponse, RepairResult, Repository,
-    ResumableOperationSummary, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WtError,
+    ResumableOperationSummary, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WorktreeLockResult, WtError,
 };
 use crate::wt;
 
@@ -830,6 +830,28 @@ pub async fn sync_worktree(
     spawn_blocking(move || {
         let _guard = wt::CancellationToken::single()?;
         wt::sync_worktree(&app, &repo, &branch)
+    })
+        .await
+        .map_err(|e| WtError {
+            code: "SPAWN_ERROR".to_string(),
+            message: format!("Failed to spawn background task: {}", e),
+        })?
+}
+
+/// Lock or unlock a worktree (`grove lock` / `grove unlock`)
+///
+/// A locked worktree cannot be removed by grove (with any flags) until it is unlocked.
+/// Callable from frontend as: invoke('set_worktree_lock', { repo, branch, locked, reason })
+#[command]
+pub async fn set_worktree_lock(
+    repo: String,
+    branch: String,
+    locked: bool,
+    reason: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<WorktreeLockResult, WtError> {
+    spawn_blocking(move || {
+        wt::set_worktree_lock(&app, &repo, &branch, locked, reason.as_deref().unwrap_or(""))
     })
         .await
         .map_err(|e| WtError {

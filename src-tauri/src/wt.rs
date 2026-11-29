@@ -21,7 +21,7 @@ use crate::types::{
     BranchesResult, CloneResult, CreateWorktreeResult, HealthResult, OperationProgressEvent,
     OperationState, OperationStatus, PersistentOperationType, PruneResult, PullAllResult, PullAllSummary, PullAllWorktree, PullResult, RecentWorktree,
     RemoveSelectedItem, RemoveSelectedResult, RemoveSelectedSummary, RemoveWorktreeResult,
-    RepairResult, Repository, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WtError,
+    RepairResult, Repository, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WorktreeLockResult, WtError,
     WtResult,
 };
 
@@ -2031,6 +2031,37 @@ pub fn repair_repository(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Re
     extract_json_object(&output)
 }
 
+/// Arguments for `grove lock|unlock`. The reason is user text, so it may not pose as a flag.
+pub(crate) fn worktree_lock_args<'a>(repo_name: &'a str, branch: &'a str, locked: bool, reason: &'a str) -> WtResult<Vec<&'a str>> {
+    validate_repo_name(repo_name)?;
+    validate_branch_name(branch)?;
+    let reason = reason.trim();
+    if reason.starts_with('-') || reason.chars().any(|c| c.is_control()) || reason.chars().count() > 200 {
+        return Err(WtError::new(
+            "INVALID_INPUT",
+            "The lock reason must be one line of up to 200 characters and cannot start with '-'",
+        ));
+    }
+    let mut args = vec![if locked { "lock" } else { "unlock" }, repo_name, branch];
+    if locked && !reason.is_empty() {
+        args.push(reason);
+    }
+    args.push("--json");
+    Ok(args)
+}
+
+/// Lock a worktree so nothing removes it by mistake, or unlock it again.
+pub fn set_worktree_lock(
+    app: &tauri::AppHandle,
+    repo_name: &str,
+    branch: &str,
+    locked: bool,
+    reason: &str,
+) -> WtResult<WorktreeLockResult> {
+    let args = worktree_lock_args(repo_name, branch, locked, reason)?;
+    execute_wt_json_result(app, &args)
+}
+
 /// Unlock without forcing: preserve recent locks and locks held by running processes.
 /// The CLI reports this command on stderr, including when --json is supplied.
 pub fn unlock_repository(app: &tauri::AppHandle, repo_name: &str) -> WtResult<UnlockResult> {
@@ -2244,6 +2275,15 @@ mod tests {
     #[test]
     fn create_passes_a_supported_template_flag() {
         assert_eq!(add_args("repo", "topic", Some("main"), Some("basic"), false), ["add", "repo", "topic", "main", "--json", "-t", "basic"]);
+    }
+
+    #[test]
+    fn lock_args_pass_the_reason_and_refuse_flag_like_text() {
+        assert_eq!(worktree_lock_args("scooda", "events-handover", true, " Events ").unwrap(), ["lock", "scooda", "events-handover", "Events", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "events-handover", true, "").unwrap(), ["lock", "scooda", "events-handover", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "events-handover", false, "ignored").unwrap(), ["unlock", "scooda", "events-handover", "--json"]);
+        assert!(worktree_lock_args("scooda", "events-handover", true, "-f").is_err());
+        assert!(worktree_lock_args("scooda", "events-handover", true, "two\nlines").is_err());
     }
 
     #[test]
