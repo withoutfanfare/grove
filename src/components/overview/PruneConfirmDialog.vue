@@ -124,7 +124,7 @@ async function handleConfirm() {
             <template v-else-if="entry.plan">
               <p class="text-2xs text-text-muted">
                 Base {{ entry.plan.base }} @ {{ shortSha(entry.plan.base_sha) }}
-                <template v-if="entry.plan.planned_at"> · checked {{ new Date(entry.plan.planned_at).toLocaleTimeString() }}</template>
+                <template v-if="entry.plan.checked_at"> · checked {{ new Date(entry.plan.checked_at).toLocaleTimeString() }}</template>
               </p>
               <ul class="space-y-0.5">
                 <li v-for="target in entry.plan.branches" :key="target.name" class="text-xs font-mono text-text-secondary truncate">

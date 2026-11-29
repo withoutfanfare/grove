@@ -6,6 +6,7 @@ import { resetActivityForTests, useActivity } from '@/composables/useActivity'
 
 const plan = {
   plan_id: 'plan-1',
+  checked_at: '2026-11-29T09:45:00Z',
   repo: 'demo',
   base: 'origin/main',
   base_sha: 'abcdef1234',
@@ -49,6 +50,7 @@ describe('PruneConfirmDialog', () => {
     await flushPromises()
 
     const text = wrapper.text()
+    expect(text).toContain('checked ' + new Date(plan.checked_at).toLocaleTimeString())
     expect(text).toContain('merged-no-worktree')
     expect(text).toContain('origin/main @ abcdef1')
     expect(text).toContain('feature/a (checked out in a worktree)')

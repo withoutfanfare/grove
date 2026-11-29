@@ -1227,7 +1227,7 @@ export interface PrunePlan {
   /** Comparison ref used, e.g. "origin/main" */
   base: string;
   base_sha?: string;
-  planned_at?: string;
+  checked_at?: string;
   /** Local branches that would be deleted: merged into base, no worktree */
   branches: { name: string; sha?: string; reason?: string }[];
   /** Branches deliberately left alone (checked out, protected, current) */
