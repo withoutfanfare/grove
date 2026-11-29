@@ -210,6 +210,21 @@ describe('OverviewDashboard', () => {
     wrapper.unmount()
   })
 
+  it('refreshes the affected health report and worktree list after closing Health', async () => {
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockWtCommands({ demo: [makeWorktree()] }, [], false)
+    const wrapper = mountOverview()
+    await flushPromises()
+    wrapper.findComponent({ name: 'AttentionPanel' }).vm.$emit('open-health', 'demo')
+    await nextTick()
+    mockTauriInvoke.mockClear()
+    wrapper.findComponent({ name: 'HealthPanel' }).vm.$emit('close')
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('get_repo_health', { repoName: 'demo' })
+    expect(mockTauriInvoke).toHaveBeenCalledWith('list_worktrees', { repoName: 'demo' })
+    wrapper.unmount()
+  })
+
   it('bulk pull progress panel updates reactively and shows completion', async () => {
     // Arrange: one repo with one worktree that is 2 commits behind
     const store = useWorktreeStore()

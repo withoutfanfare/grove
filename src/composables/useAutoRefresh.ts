@@ -95,6 +95,7 @@ export function useAutoRefresh(): UseAutoRefreshReturn {
   // State
   const isEnabled = ref(false);
   const isRefreshing = ref(false);
+  let activeRefreshes = 0;
   const isPaused = ref(false);
   const lastRefreshTime = ref<number | null>(null);
   const lastActivityTime = ref<number>(Date.now());
@@ -195,15 +196,10 @@ export function useAutoRefresh(): UseAutoRefreshReturn {
    * H12 Fix: Defensive double-refresh check at the start.
    * H11 Note: Operations should call pause() before starting and resume() after completing.
    */
-  async function performRefresh(): Promise<void> {
+  async function performRefresh(manual = false): Promise<void> {
     const repoName = store.selectedRepoName;
 
-    // H12 Fix: Defensive double-refresh check
-    // If already refreshing, log warning and return early
-    if (isRefreshing.value) {
-      console.warn('[useAutoRefresh] performRefresh called while already refreshing - skipping');
-      return;
-    }
+    if (isRefreshing.value && !manual) return;
 
     // Guard: don't refresh if conditions aren't met
     if (!isEnabled.value || isPaused.value || !repoName) {
@@ -214,6 +210,7 @@ export function useAutoRefresh(): UseAutoRefreshReturn {
       return;
     }
 
+    activeRefreshes++;
     isRefreshing.value = true;
 
     try {
@@ -232,7 +229,7 @@ export function useAutoRefresh(): UseAutoRefreshReturn {
       }
     } finally {
       // H12 Fix: Ensure isRefreshing is always reset in finally block
-      isRefreshing.value = false;
+      isRefreshing.value = --activeRefreshes > 0;
     }
   }
 
@@ -384,8 +381,8 @@ export function useAutoRefresh(): UseAutoRefreshReturn {
     // Reset the interval timer
     pauseInterval();
 
-    // Perform the refresh
-    await performRefresh();
+    // A manual request joins the list fetch and asks it for one trailing read.
+    await performRefresh(true);
 
     // Resume interval if enabled and not paused
     if (isEnabled.value && !isPaused.value && windowFocused.value) {

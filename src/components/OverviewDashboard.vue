@@ -137,6 +137,11 @@ async function handleRepair(repo: string) {
 const showHealthPanel = ref(false)
 const healthPanelRepo = ref('')
 
+async function closeHealth() {
+  showHealthPanel.value = false
+  if (healthPanelRepo.value) await refreshRepos([healthPanelRepo.value], true)
+}
+
 function handleOpenHealth(repo: string) {
   healthPanelRepo.value = repo
   showHealthPanel.value = true
@@ -394,7 +399,7 @@ async function handlePruneDone(repos: string[]) {
     </template>
 
     <!-- Dialogs and panels (self-contained — repo chosen per action) -->
-    <HealthPanel :is-open="showHealthPanel" :repo-name="healthPanelRepo" @close="showHealthPanel = false" />
+    <HealthPanel :is-open="showHealthPanel" :repo-name="healthPanelRepo" @close="closeHealth" />
 
     <DeleteWorktreeDialog :is-open="showDeleteDialog" :worktree="worktreeToDelete" :repo-name="deleteRepo"
       @close="handleDeleteClosed" />

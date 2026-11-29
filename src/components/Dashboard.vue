@@ -273,8 +273,6 @@ onMounted(async () => {
     await fetchWorktrees({ silent: store.isRepoLoaded(selectedRepoName.value) })
     // Start auto-refresh after initial load
     startAutoRefresh()
-    // Start file watching for real-time updates
-    await startWatching(selectedRepoName.value)
   }
   // Start background fetch for remote tracking
   startBackgroundFetch()
@@ -297,7 +295,6 @@ onMounted(async () => {
 onUnmounted(() => {
   stopAutoRefresh()
   stopBackgroundFetch()
-  stopWatching()
   unregisterWatcher()
   cleanupWorktrees()
   if (unlistenQuickSwitch) {
@@ -354,8 +351,6 @@ watch(selectedRepoName, async (newName, oldName) => {
   if (newName && newName !== oldName) {
     // Clear search when switching repositories; filter and sort persist
     clearWorktreeSearch()
-    // Stop watching the old repo
-    await stopWatching()
     const currentFetch = ++fetchCounter.value
     // Stale-while-revalidate: cached repos were painted synchronously by
     // selectRepository, so revalidate silently (no skeleton flash).
@@ -365,15 +360,22 @@ watch(selectedRepoName, async (newName, oldName) => {
     if (currentFetch !== fetchCounter.value) return
     // Start auto-refresh for the new repository
     startAutoRefresh()
-    // Start file watching for real-time updates
-    if (currentFetch !== fetchCounter.value) return
-    await startWatching(newName)
   } else if (!newName) {
     // Stop auto-refresh and watching when no repository is selected
+    fetchCounter.value++
     stopAutoRefresh()
-    await stopWatching()
   }
 })
+
+watch(
+  () => JSON.stringify([selectedRepoName.value, store.isRepoLoaded(selectedRepoName.value ?? ''), ...worktrees.value.map(wt => wt.path)]),
+  () => {
+    const repo = selectedRepoName.value
+    if (repo && store.isRepoLoaded(repo)) void startWatching(repo, worktrees.value.map(wt => wt.path))
+    else void stopWatching()
+  },
+  { immediate: true }
+)
 
 function dismissError() {
   store.clearError()

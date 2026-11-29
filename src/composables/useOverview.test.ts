@@ -154,6 +154,23 @@ describe('useOverview', () => {
     expect(healthCallCount()).toBe(2)
   })
 
+  it('runs a forced refresh during an automatic read and keeps the newer snapshot', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockCommands({ demo: [makeWorktree()] })
+    await useOverview().refreshAll()
+    mockTauriInvoke.mockClear()
+    let release!: (rows: Worktree[]) => void
+    mockTauriInvoke.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+    const automatic = useOverview().refreshAll()
+    const forced = useOverview().refreshAll({ force: true })
+    await useOverview().refreshRepos(['demo'])
+    release([makeWorktree({ branch: 'old' })])
+    await Promise.all([automatic, forced])
+    expect(healthCallCount()).toBe(1)
+    expect(useOverviewStore().snapshots.demo.worktrees[0].branch).toBe('main')
+  })
+
   it('refreshRepos only re-fetches the given repos', async () => {
     const worktreeStore = useWorktreeStore()
     worktreeStore.setRepositories([

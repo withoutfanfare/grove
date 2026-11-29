@@ -389,8 +389,8 @@ export function useWt() {
    * Start watching a repository's worktrees for changes.
    * Emits `worktree_changed` events when changes are detected.
    */
-  async function startWatchingRepo(repoName: string): Promise<void> {
-    await invoke('start_watching', { repoName });
+  async function startWatchingRepo(repoName: string, paths: string[]): Promise<void> {
+    await invoke('start_watching', { repoName, paths });
   }
 
   /**

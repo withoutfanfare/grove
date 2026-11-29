@@ -3,6 +3,9 @@ import { useWt } from './useWt';
 
 /** Maximum repos queried concurrently during the cheap tier */
 const CHEAP_TIER_CONCURRENCY = 3;
+const fullRuns = new WeakMap<ReturnType<typeof useOverviewStore>, Promise<void>>();
+const latestCheap = new Map<string, symbol>();
+const latestExpensive = new Map<string, symbol>();
 
 /**
  * Refresh orchestration for the overview dashboard.
@@ -39,13 +42,15 @@ export function useOverview() {
   /** Cheap tier: refresh worktree lists, updating the store per repo */
   async function refreshCheap(repoNames: string[]): Promise<void> {
     await runWithConcurrency(repoNames, CHEAP_TIER_CONCURRENCY, async (repo) => {
+      const current = Symbol();
+      latestCheap.set(repo, current);
       const generation = worktreeStore.removalGenerations[repo] ?? 0;
       try {
         const worktrees = await wt.listWorktrees(repo);
-        if (generation !== (worktreeStore.removalGenerations[repo] ?? 0)) return;
+        if (latestCheap.get(repo) !== current || generation !== (worktreeStore.removalGenerations[repo] ?? 0)) return;
         overviewStore.setWorktreeSnapshot(repo, worktrees, Date.now());
       } catch (error) {
-        if (generation !== (worktreeStore.removalGenerations[repo] ?? 0)) return;
+        if (latestCheap.get(repo) !== current || generation !== (worktreeStore.removalGenerations[repo] ?? 0)) return;
         // Per-repo failure isolation: record the error, keep stale data
         overviewStore.setSnapshotError(repo, wt.toWtError(error).message, Date.now());
       }
@@ -60,21 +65,26 @@ export function useOverview() {
       if (!force && !overviewStore.shouldRefreshExpensive(repo, now)) continue;
       // Skip repos whose cheap tier failed — health would fail the same way
       if (overviewStore.snapshots[repo]?.error) continue;
+      const current = Symbol();
+      latestExpensive.set(repo, current);
+      const superseded = () => latestExpensive.get(repo) !== current || generation !== (worktreeStore.removalGenerations[repo] ?? 0);
       let failed = false;
       try {
         const health = await wt.getRepoHealth(repo);
-        if (generation !== (worktreeStore.removalGenerations[repo] ?? 0)) continue;
+        if (superseded()) continue;
         overviewStore.setHealth(repo, health);
       } catch (error) {
+        if (superseded()) continue;
         failed = true;
         console.warn(`[useOverview] Health refresh failed for ${repo}:`, error);
         overviewStore.setCheckError(repo, 'health', wt.toWtError(error).message);
       }
       try {
         const diskUsage = await wt.getRepoDiskUsage(repo);
-        if (generation !== (worktreeStore.removalGenerations[repo] ?? 0)) continue;
+        if (superseded()) continue;
         overviewStore.setDiskUsage(repo, diskUsage);
       } catch (error) {
+        if (superseded()) continue;
         failed = true;
         console.warn(`[useOverview] Disk usage refresh failed for ${repo}:`, error);
         overviewStore.setCheckError(repo, 'disk', wt.toWtError(error).message);
@@ -89,27 +99,35 @@ export function useOverview() {
    * Pass force to bypass the expensive-tier throttle (manual ⌘R).
    */
   async function refreshAll(opts?: { force?: boolean }): Promise<void> {
-    // The refreshing guard intentionally scopes only the cheap tier: a second
-    // refreshAll during the expensive tail is benign (idempotent store writes,
-    // per-repo throttle) and must not block cheap-only refreshes.
-    if (overviewStore.refreshing) return;
+    const pending = fullRuns.get(overviewStore);
+    if (pending) {
+      await pending;
+      if (opts?.force) await refreshAll(opts);
+      return;
+    }
     const repoNames = worktreeStore.repositories.map((r) => r.name);
     // A transient empty repo list must not wipe the snapshot cache
     if (repoNames.length === 0) return;
     overviewStore.pruneSnapshots(repoNames);
-    overviewStore.setRefreshing(true);
-    try {
-      await refreshCheap(repoNames);
-    } finally {
-      overviewStore.setRefreshing(false);
-    }
-    await refreshExpensive(repoNames, opts?.force ?? false);
+    const run = (async () => {
+      overviewStore.setRefreshing(true);
+      try {
+        await refreshCheap(repoNames);
+        await refreshExpensive(repoNames, opts?.force ?? false);
+      } finally {
+        overviewStore.setRefreshing(false);
+        fullRuns.delete(overviewStore);
+      }
+    })();
+    fullRuns.set(overviewStore, run);
+    await run;
   }
 
   /** Re-fetch the cheap tier for specific repos only (after an action) */
-  async function refreshRepos(repoNames: string[]): Promise<void> {
+  async function refreshRepos(repoNames: string[], includeChecks = false): Promise<void> {
     if (repoNames.length === 0) return;
     await refreshCheap(repoNames);
+    if (includeChecks) await refreshExpensive(repoNames, true);
   }
 
   return { refreshAll, refreshRepos };
