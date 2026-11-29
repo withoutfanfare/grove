@@ -39,7 +39,7 @@ let globalFetchId = 0;
 
 // Repos with a visible (non-silent) fetch in flight. Loading follows the selected
 // repo's membership, so another repo's slower fetch cannot hold it on or clear it.
-const visibleInFlight = new Set<string>();
+const visibleInFlight = new Map<string, number>();
 
 // Track the expected fetch ID for the current repository
 // Only updates from this fetch ID should be applied to the store
@@ -126,6 +126,13 @@ export function useWorktrees() {
     }, TRAY_REFRESH_DEBOUNCE_MS);
   }
 
+  function trackVisible(repo: string, delta: 1 | -1): void {
+    const count = (visibleInFlight.get(repo) ?? 0) + delta;
+    if (count > 0) visibleInFlight.set(repo, count);
+    else visibleInFlight.delete(repo);
+    if (repo === store.selectedRepoName) store.setLoadingWorktrees(count > 0);
+  }
+
   /**
    * Internal function to fetch worktrees with proper error handling.
    * Tries getWorktreeStatus first, falls back to listWorktrees.
@@ -163,8 +170,7 @@ export function useWorktrees() {
     // Silent revalidation keeps the cached list painted (no skeleton); only the
     // visible (non-silent) path toggles the loading state.
     if (!opts?.silent) {
-      visibleInFlight.add(repoName);
-      store.setLoadingWorktrees(true);
+      trackVisible(repoName, 1);
     }
     store.clearError();
 
@@ -182,13 +188,7 @@ export function useWorktrees() {
           return;
         }
 
-        // Also verify this is still the selected repo
-        if (store.selectedRepoName !== repoName) {
-          console.debug(`[useWorktrees] Repo changed during fetch, discarding response for ${repoName}`);
-          return;
-        }
-
-        store.setWorktrees(worktrees);
+        store.setWorktrees(worktrees, repoName);
         store.observedAt[repoName] = Date.now();
       } catch (error) {
         if (expectedFetchId.get(repoName) === fetchId) {
@@ -212,8 +212,7 @@ export function useWorktrees() {
       // here; the flag stays on only if the selected repo has its own visible fetch running.
       // Silent revalidation never toggled loading, so it must not clear it either.
       if (!opts?.silent) {
-        visibleInFlight.delete(repoName);
-        store.setLoadingWorktrees(visibleInFlight.has(store.selectedRepoName ?? ''));
+        trackVisible(repoName, -1);
       }
     }
   }
@@ -233,8 +232,7 @@ export function useWorktrees() {
    * Debounced fetch worktrees - prevents UI flickering during rapid updates.
    * Cancels any pending refresh for the same repo before scheduling a new one.
    */
-  function fetchWorktreesDebounced(): void {
-    const repoName = store.selectedRepoName;
+  function fetchWorktreesDebounced(repoName = store.selectedRepoName): void {
     if (!repoName) {
       return;
     }
@@ -270,7 +268,6 @@ export function useWorktrees() {
 
   /**
    * Fetch worktrees for a specific repository
-   * @deprecated Use fetchWorktrees() after selecting the repo via useRepos().selectRepository()
    */
   async function fetchWorktreesForRepo(repoName: string): Promise<void> {
     await fetchWorktreesInternal(repoName);
@@ -394,7 +391,7 @@ export function useWorktrees() {
    * Returns the CreateWorktreeResponse on success, null on failure
    */
   async function createWorktree(options: CreateWorktreeOptions): Promise<CreateWorktreeResponse | null> {
-    store.setLoadingWorktrees(true);
+    trackVisible(options.repo, 1);
     store.clearError();
 
     try {
@@ -411,7 +408,7 @@ export function useWorktrees() {
       store.setError(wtError);
       return null;
     } finally {
-      store.setLoadingWorktrees(false);
+      trackVisible(options.repo, -1);
     }
   }
 
@@ -420,7 +417,7 @@ export function useWorktrees() {
    * Returns the RemoveWorktreeResponse on success, null on failure
    */
   async function removeWorktree(options: RemoveWorktreeOptions): Promise<RemoveWorktreeResponse | null> {
-    store.setLoadingWorktrees(true);
+    trackVisible(options.repo, 1);
     store.clearError();
 
     try {
@@ -453,7 +450,7 @@ export function useWorktrees() {
       store.setError(wtError);
       return null;
     } finally {
-      store.setLoadingWorktrees(false);
+      trackVisible(options.repo, -1);
     }
   }
 
@@ -467,7 +464,7 @@ export function useWorktrees() {
       const result = await wt.pullWorktree(repo, branch);
       recordActivity({ action: 'Pull', repo, target: branch, status: result.success && !result.conflicts ? 'succeeded' : 'failed', details: result.message });
       // Refresh the worktree list to update status
-      await fetchWorktrees();
+      await fetchWorktreesInternal(repo);
       scheduleTrayRefresh();
       return result;
     } catch (error) {
@@ -490,7 +487,7 @@ export function useWorktrees() {
       const result = await wt.syncWorktree(repo, branch);
       recordActivity({ action: `Sync onto ${result.base}`, repo, target: branch, status: result.success && !result.conflicts ? 'succeeded' : 'failed', details: result.message });
       // Refresh the worktree list to update status
-      await fetchWorktrees();
+      await fetchWorktreesInternal(repo);
       scheduleTrayRefresh();
       return result;
     } catch (error) {
@@ -542,7 +539,7 @@ export function useWorktrees() {
       const result = await wt.pullAllWorktrees(repoName, operationId, expectedTargets);
       recordBatch('Pull all', repoName, result.worktrees.map((w) => ({ target: w.branch, ok: w.success, message: w.message })));
       // Refresh the worktree list after pulling all (debounced to prevent flicker)
-      fetchWorktreesDebounced();
+      fetchWorktreesDebounced(repoName);
       scheduleTrayRefresh();
       // Notify if window not focused
       if (result?.summary) {
@@ -566,7 +563,7 @@ export function useWorktrees() {
       const result = await wt.pullSelectedWorktrees(repoName, branches, operationId);
       recordBatch('Pull selected', repoName, result.worktrees.map((w) => ({ target: w.branch, ok: w.success, message: w.message })), branches);
       // Refresh the worktree list after pulling (debounced to prevent flicker)
-      fetchWorktreesDebounced();
+      fetchWorktreesDebounced(repoName);
       scheduleTrayRefresh();
       return result;
     } catch (error) {
@@ -598,7 +595,7 @@ export function useWorktrees() {
         .filter(item => item.success || item.error_code === 'WORKTREE_NOT_FOUND')
         .map(item => item.branch));
       // Refresh after batch removal (debounced to prevent flicker)
-      fetchWorktreesDebounced();
+      fetchWorktreesDebounced(repoName);
       scheduleTrayRefresh();
       return result;
     } catch (error) {

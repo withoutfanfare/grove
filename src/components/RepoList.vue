@@ -29,7 +29,7 @@ const emit = defineEmits<{
 const store = useWorktreeStore()
 const { repositories, selectedRepoName, loading, recentWorktrees, loadingRecent } = storeToRefs(store)
 const { selectRepository, refreshRepositories } = useRepos()
-const { fetchWorktrees, openInEditor, openInTerminal, openInBrowser } = useWorktrees()
+const { fetchWorktrees, fetchWorktreesForRepo, openInEditor, openInTerminal, openInBrowser } = useWorktrees()
 const { fetchRecentWorktrees } = useRecent()
 const { tooltipWithShortcut: _tooltipWithShortcut } = useShortcutTooltip()
 const { toast } = useToast()
@@ -293,7 +293,11 @@ async function handleRefreshRepo(repoName: string) {
   refreshingRepo.value = repoName
 
   try {
-    await fetchWorktrees()
+    await fetchWorktreesForRepo(repoName)
+    if (store.refreshErrors[repoName]) {
+      toast.error(`${repoName}: ${store.refreshErrors[repoName]}`)
+      return
+    }
     toast.success(`${repoName}: Refreshed`)
   } catch (e) {
     const errorMessage = toWtError(e).message

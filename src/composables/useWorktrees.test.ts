@@ -97,6 +97,48 @@ describe('useWorktrees', () => {
     })
   })
 
+  it('refreshes the mutated repository cache after the user switches away', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'one', worktrees: 1 }, { name: 'two', worktrees: 0 }])
+    store.selectRepository('one')
+    const row = { path: '/one/x', branch: 'x', sha: '1', ahead: 0, behind: 0, dirty: false }
+    let finish!: () => void
+    mockTauriInvoke.mockImplementation(async command => {
+      if (command === 'pull_worktree') {
+        await new Promise<void>(resolve => { finish = resolve })
+        return { success: true }
+      }
+      return [row]
+    })
+    const pull = useWorktrees().pullWorktree('one', 'x')
+    store.selectRepository('two')
+    finish()
+    await pull
+    expect(store.getCachedWorktrees('one')).toEqual([row])
+    expect(store.worktrees).toEqual([])
+  })
+
+  it('keeps a visible fetch loading after a concurrent failed removal', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'load', worktrees: 1 }])
+    store.selectRepository('load')
+    let release!: () => void
+    mockTauriInvoke.mockImplementation(async command => {
+      if (command === 'get_worktree_status') {
+        await new Promise<void>(resolve => { release = resolve })
+        return []
+      }
+      throw { code: 'COMMAND_FAILED', message: 'Busy' }
+    })
+    const api = useWorktrees()
+    const listing = api.fetchWorktrees()
+    await api.removeWorktree({ repo: 'load', branch: 'topic' })
+    const loading = store.loadingWorktrees
+    release()
+    await listing
+    expect(loading).toBe(true)
+  })
+
   describe('silent revalidation', () => {
     it('never toggles loadingWorktrees but still reconciles via setWorktrees', async () => {
       const resolved = [
@@ -122,7 +164,7 @@ describe('useWorktrees', () => {
 
       expect(setLoadingSpy).not.toHaveBeenCalledWith(true)
       expect(setLoadingSpy).not.toHaveBeenCalledWith(false)
-      expect(setWorktreesSpy).toHaveBeenCalledWith(resolved)
+      expect(setWorktreesSpy).toHaveBeenCalledWith(resolved, 'my-repo')
       expect(store.worktrees).toEqual(resolved)
     })
 

@@ -67,7 +67,13 @@ export const useWorktreeStore = defineStore('worktrees', () => {
     repositories.value = repos;
   }
 
-  function setWorktrees(wts: Worktree[]) {
+  function setWorktrees(wts: Worktree[], repo = selectedRepoName.value) {
+    if (repo) {
+      delete refreshErrors.value[repo];
+      loadedRepos.value.add(repo);
+      worktreeCache.value[repo] = wts;
+    }
+    if (repo !== selectedRepoName.value) return;
     worktrees.value = wts;
     // Drop any selected paths that no longer exist (e.g. after a batch delete)
     if (selectedPaths.value.size > 0) {
@@ -77,12 +83,7 @@ export const useWorktreeStore = defineStore('worktrees', () => {
         selectedPaths.value = pruned;
       }
     }
-    // Cache for lazy loading
-    if (selectedRepoName.value) {
-      delete refreshErrors.value[selectedRepoName.value];
-      loadedRepos.value.add(selectedRepoName.value);
-      worktreeCache.value[selectedRepoName.value] = wts;
-    }
+
   }
 
   function removeWorktreeTargets(repo: string, targets: string[]) {
@@ -260,6 +261,10 @@ export const useWorktreeStore = defineStore('worktrees', () => {
   }
 
   function reset() {
+    worktreeCache.value = {};
+    loadedRepos.value.clear();
+    removalGenerations.value = {};
+    expandOnFocus.value = false;
     repositories.value = [];
     selectedRepoName.value = null;
     worktrees.value = [];
