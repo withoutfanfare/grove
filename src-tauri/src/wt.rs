@@ -2333,6 +2333,42 @@ mod tests {
     }
 
     #[test]
+    fn batch_pull_updates_eight_worktrees_of_one_bare_repository() {
+        let scratch = tempfile::tempdir().unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("HOME", scratch.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
+                .args(args)
+                .output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let root = scratch.path();
+        let origin = root.join("origin");
+        let bare = root.join("shared.git");
+        git(root, &["init", "-q", "-b", "main", "origin"]);
+        git(&origin, &["commit", "--allow-empty", "-qm", "initial"]);
+        git(root, &["clone", "--bare", "origin", "shared.git"]);
+        git(&bare, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+        let worktrees: Vec<_> = (0..8).map(|i| {
+            let name = format!("topic-{i}");
+            let path = root.join(&name);
+            git(&bare, &["worktree", "add", "-qb", &name, path.to_str().unwrap(), "main"]);
+            path
+        }).collect();
+        git(&origin, &["commit", "--allow-empty", "-qm", "upstream change"]);
+        let expected = git(&origin, &["rev-parse", "HEAD"]);
+        let heads = map_pull_targets(&worktrees, |(_, worktree)| {
+            git(worktree, &["pull", "--rebase", "origin", "main"]);
+            git(worktree, &["rev-parse", "HEAD"])
+        });
+        assert_eq!(heads, vec![expected; 8]);
+    }
+
+    #[test]
     fn clone_branch_is_the_third_positional_argument() {
         let url = "https://example.test/sample.git";
         assert_eq!(clone_args(url, Some("work"), Some("develop")).unwrap(),
