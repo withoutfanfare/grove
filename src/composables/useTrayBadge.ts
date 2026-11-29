@@ -59,7 +59,7 @@ export function useTrayBadge() {
   watch([() => store.repositories, () => settings.value.trayBadgeEnabled, () => store.selectedRepoName],
     ([repos, enabled, selected]) => {
       if (enabled && selected) {
-        void refreshRepos(repos.filter(r => r.name !== selected && !overview.snapshots[r.name] && !store.isRepoLoaded(r.name)).map(r => r.name));
+        void refreshRepos(repos.filter(r => r.name !== selected && !overview.snapshots[r.name]?.refreshedAt && !store.isRepoLoaded(r.name)).map(r => r.name));
       }
     }, { immediate: true });
 

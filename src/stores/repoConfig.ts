@@ -13,7 +13,8 @@ import { isWtError } from '../types';
 
 export const useRepoConfigStore = defineStore('repoConfig', () => {
   // State
-  const protectedBranches = ref<Record<string, string[]>>({});
+  // No prototype, so a repository named like an Object method ("constructor") has no rules until loaded.
+  const protectedBranches = ref<Record<string, string[]>>(Object.create(null));
   let lastRead = 0;
   const latestByRepo = new Map<string, number>();
   const effectiveConfig = ref<Config | null>(null);
@@ -157,7 +158,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
   function reset(): void {
     lastRead++;
     latestByRepo.clear();
-    protectedBranches.value = {};
+    protectedBranches.value = Object.create(null);
     effectiveConfig.value = null;
     configFiles.value = [];
     openFile.value = null;

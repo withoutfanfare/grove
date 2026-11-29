@@ -184,6 +184,7 @@ export function useWorktrees() {
       // so there is no fallback here: retrying the same command after a
       // failure only doubled the error-path latency.
       try {
+        const startedAt = Date.now();
         const worktrees = await wt.getWorktreeStatus(repoName);
 
         // C2 Fix: Validate fetch ID before updating store
@@ -194,7 +195,7 @@ export function useWorktrees() {
         }
 
         store.setWorktrees(worktrees, repoName);
-        store.observedAt[repoName] = Date.now();
+        store.observedAt[repoName] = startedAt;
       } catch (error) {
         if (current()) {
           store.refreshErrors[repoName] = wt.toWtError(error).message;
@@ -496,9 +497,13 @@ export function useWorktrees() {
       toast.warning('Select a branch to sync. This worktree has a detached HEAD.');
       return null;
     }
-    if (!await ask(`Rebase ${repo}/${branch} onto its base branch?`, {
+    const confirmed = await ask(`Rebase ${repo}/${branch} onto its base branch?`, {
       title: 'Confirm sync', okLabel: 'Sync', cancelLabel: 'Cancel',
-    })) return null;
+    }).catch((error) => {
+      toast.error(`${branch}: Could not ask for confirmation: ${wt.toWtError(error).message}`);
+      return false;
+    });
+    if (!confirmed) return null;
     setWorktreeOperation(repo, branch, 'syncing');
     try {
       const result = await wt.syncWorktree(repo, branch);

@@ -348,6 +348,9 @@ pub fn refresh_tray_menu(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()
 }
 
 fn rebuild_tray_menu(app: &AppHandle) {
+    // One rebuild at a time, so a slow older listing cannot publish over a newer menu.
+    static REBUILD: Mutex<()> = Mutex::new(());
+    let _turn = REBUILD.lock().unwrap_or_else(|e| e.into_inner());
     let tray_id = match TRAY_ID.lock() {
         Ok(guard) => guard.clone(),
         Err(e) => e.into_inner().clone(),

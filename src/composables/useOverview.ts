@@ -45,12 +45,17 @@ export function useOverview() {
       const current = Symbol();
       latestCheap.set(repo, current);
       const generation = worktreeStore.removalGenerations[repo] ?? 0;
+      const cache = worktreeStore.cacheGeneration;
+      const superseded = () => latestCheap.get(repo) !== current || cache !== worktreeStore.cacheGeneration
+        || generation !== (worktreeStore.removalGenerations[repo] ?? 0);
+      // Stamp the snapshot with when the read began, so the tray can compare it with newer reads.
+      const startedAt = Date.now();
       try {
         const worktrees = await wt.listWorktrees(repo);
-        if (latestCheap.get(repo) !== current || generation !== (worktreeStore.removalGenerations[repo] ?? 0)) return;
-        overviewStore.setWorktreeSnapshot(repo, worktrees, Date.now());
+        if (superseded()) return;
+        overviewStore.setWorktreeSnapshot(repo, worktrees, startedAt);
       } catch (error) {
-        if (latestCheap.get(repo) !== current || generation !== (worktreeStore.removalGenerations[repo] ?? 0)) return;
+        if (superseded()) return;
         // Per-repo failure isolation: record the error, keep stale data
         overviewStore.setSnapshotError(repo, wt.toWtError(error).message, Date.now());
       }
@@ -61,13 +66,15 @@ export function useOverview() {
   async function refreshExpensive(repoNames: string[], force = false): Promise<void> {
     for (const repo of repoNames) {
       const generation = worktreeStore.removalGenerations[repo] ?? 0;
+      const cache = worktreeStore.cacheGeneration;
       const now = Date.now();
       if (!force && !overviewStore.shouldRefreshExpensive(repo, now)) continue;
       // Skip repos whose cheap tier failed — health would fail the same way
       if (overviewStore.snapshots[repo]?.error) continue;
       const current = Symbol();
       latestExpensive.set(repo, current);
-      const superseded = () => latestExpensive.get(repo) !== current || generation !== (worktreeStore.removalGenerations[repo] ?? 0);
+      const superseded = () => latestExpensive.get(repo) !== current || cache !== worktreeStore.cacheGeneration
+        || generation !== (worktreeStore.removalGenerations[repo] ?? 0);
       let failed = false;
       try {
         const health = await wt.getRepoHealth(repo);
@@ -102,7 +109,8 @@ export function useOverview() {
     const pending = fullRuns.get(overviewStore);
     if (pending) {
       await pending;
-      if (opts?.force) await refreshAll(opts);
+      // The finished run used the repository list from when it began; catch any repository added since.
+      if (opts?.force || worktreeStore.repositories.some((r) => !overviewStore.snapshots[r.name])) await refreshAll(opts);
       return;
     }
     const repoNames = worktreeStore.repositories.map((r) => r.name);

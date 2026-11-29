@@ -159,7 +159,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
       if (event.key.toLowerCase() !== definition.key.toLowerCase()) return
 
       if (!requiresModifier && (document.querySelector('[aria-modal="true"], [role="dialog"], [role="alertdialog"]') ||
-          (event.key !== 'Escape' && event.target instanceof Element &&
+          (['Enter', 'ArrowUp', 'ArrowDown'].includes(event.key) && event.target instanceof Element &&
            event.target.closest('button, a[href], [role="button"], [role="menu"], [contenteditable]')))) return
 
       // Optional guard: skip entirely (no preventDefault) so native keystrokes pass through

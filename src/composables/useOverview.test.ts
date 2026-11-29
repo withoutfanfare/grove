@@ -62,6 +62,19 @@ describe('useOverview', () => {
     resetTauriMocks()
   })
 
+  it('discards a listing that started before a cache reset', async () => {
+    const worktreeStore = useWorktreeStore()
+    worktreeStore.setRepositories([{ name: 'demo', worktrees: 1 }])
+    let release!: (rows: Worktree[]) => void
+    mockTauriInvoke.mockImplementation((command: string) =>
+      command === 'list_worktrees' ? new Promise((resolve) => { release = resolve }) : Promise.resolve(undefined))
+    const pending = useOverview().refreshRepos(['demo'])
+    worktreeStore.reset()
+    release([makeWorktree()])
+    await pending
+    expect(useOverviewStore().snapshots.demo).toBeUndefined()
+  })
+
   it('populates a snapshot per repo from list_worktrees', async () => {
     const worktreeStore = useWorktreeStore()
     worktreeStore.setRepositories([

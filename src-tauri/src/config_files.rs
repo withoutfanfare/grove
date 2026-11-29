@@ -289,7 +289,7 @@ fn parse_config_value(raw: &str) -> String {
         }
         return value;
     }
-    let mut previous_space = false;
+    let mut previous_space = raw.starts_with(char::is_whitespace);
     for (offset, c) in trimmed.char_indices() {
         if c == '#' && previous_space { return trimmed[..offset].trim_end().to_string(); }
         previous_space = c.is_whitespace();
@@ -641,6 +641,8 @@ DB_CREATE=true
     #[test]
     fn config_values_round_trip_hashes_quotes_and_backslashes() {
         assert_eq!(parse_config_value("a#b  # comment"), "a#b");
+        assert_eq!(parse_config_value(" # use the default"), "");
+        assert_eq!(parse_config_value("#abc"), "#abc");
         assert_eq!(parse_config_value(r#""a\"b" # comment"#), r#"a"b"#);
         let dir = tempfile::tempdir().unwrap();
         let value = r#"a # b "quoted" \path"#;

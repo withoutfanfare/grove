@@ -26,6 +26,10 @@ describe('useWorktreeSelection', () => {
     repoConfig.protectedBranches.demo = ['main', 'release/*']
   })
 
+  it('treats a repository named like an Object method as having no rules loaded', () => {
+    expect(useWorktreeSelection().unselectableReason(list[0], 'constructor')).toBe('Branch protection unavailable')
+  })
+
   it('marks protected worktrees unselectable but lets detached ones be selected', () => {
     const sel = useWorktreeSelection()
     expect(sel.isSelectable(list[0])).toBe(true)

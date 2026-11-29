@@ -58,6 +58,20 @@ describe('useKeyboardShortcuts focus gating', () => {
     }
   })
 
+  it.each([['/', 'onFocusSearch'], ['j', 'onSelectNextWorktree']] as const)('runs %s while a button has focus', (key, handler) => {
+    const action = vi.fn()
+    const wrapper = mountWithShortcuts({ [handler]: action })
+    const button = document.body.appendChild(document.createElement('button'))
+    button.focus()
+    try {
+      button.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+      expect(action).toHaveBeenCalledOnce()
+    } finally {
+      button.remove()
+      wrapper.unmount()
+    }
+  })
+
   it('preserves copying selected text when a worktree is focused', () => {
     const wrapper = mountWithShortcuts({ onCopyPath: vi.fn(), onHasFocusedWorktree: () => true })
     const node = document.body.appendChild(document.createTextNode('commit hash'))

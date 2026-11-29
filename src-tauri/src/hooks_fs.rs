@@ -519,6 +519,9 @@ pub fn rename_hook(
     hooks_dir: Option<&str>,
 ) -> Result<HookScriptMeta, WtError> {
     let (canonical, event, scope, repo) = resolve_hook(path, hooks_dir)?;
+    if scope == HookScope::Single {
+        return Err(WtError::new("INVALID_INPUT", "A single lifecycle hook must keep its event name"));
+    }
 
     // Determine if this is a .d script for validation
     let is_d_script = matches!(scope, HookScope::GlobalD | HookScope::RepoD);
@@ -646,6 +649,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("custom-hooks");
         assert_eq!(get_hooks_dir(root.to_str()).unwrap(), root);
+    }
+
+    #[test]
+    fn single_lifecycle_hook_keeps_its_event_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("post-add");
+        fs::write(&hook, "#!/bin/sh\n").unwrap();
+        assert!(rename_hook(hook.to_str().unwrap(), "post-add.sh", dir.path().to_str()).is_err());
+        assert!(hook.exists());
     }
 
     #[test]

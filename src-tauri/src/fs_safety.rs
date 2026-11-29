@@ -278,8 +278,8 @@ pub fn write_text_file_atomic(
 
     // Write to temporary file in the same directory
     let temp_path = path.with_file_name(format!(".grove-{}.tmp", uuid::Uuid::new_v4()));
-    
-    {
+
+    let write = || -> Result<(), WtError> {
         let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp_path).map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to create temp file: {}", e))
         })?;
@@ -291,23 +291,20 @@ pub fn write_text_file_atomic(
         file.sync_all().map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to sync temp file: {}", e))
         })?;
-    }
 
-    // Set permissions on temp file
-    #[cfg(unix)]
-    {
-        let permissions = fs::Permissions::from_mode(mode);
-        fs::set_permissions(&temp_path, permissions).map_err(|e| {
+        // Set permissions on temp file
+        #[cfg(unix)]
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode)).map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to set permissions: {}", e))
         })?;
-    }
 
-    // Atomic rename
-    fs::rename(&temp_path, path).map_err(|e| {
-        // Clean up temp file if rename fails
-        let _ = fs::remove_file(&temp_path);
-        WtError::new("IO_ERROR", format!("Failed to rename temp file: {}", e))
-    })?;
+        // Atomic rename
+        fs::rename(&temp_path, path).map_err(|e| {
+            WtError::new("IO_ERROR", format!("Failed to rename temp file: {}", e))
+        })
+    };
+    // A failure at any step leaves the temp file behind, so remove it once here.
+    write().inspect_err(|_| { let _ = fs::remove_file(&temp_path); })?;
 
     Ok(())
 }
@@ -465,6 +462,16 @@ mod tests {
         assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
         assert_eq!(fs::metadata(backup).unwrap().permissions().mode() & 0o111, 0);
         assert_ne!(fs::metadata(hook).unwrap().permissions().mode() & 0o111, 0);
+    }
+
+    #[test]
+    fn failed_save_removes_its_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("occupied");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+        assert!(write_text_file_atomic(&target, "content", 0o600, false).is_err());
+        assert!(fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     }
 
     #[test]

@@ -2006,7 +2006,7 @@ struct WorktreeMenu {
     id: String,
     repo: String,
     branch: String,
-    path: String,
+    path: Option<String>,
     url: Option<String>,
 }
 
@@ -2035,10 +2035,11 @@ pub async fn show_worktree_context_menu(
         message: "Main window not found".to_string(),
     })?;
 
-    let path = validate_path(&path)?.to_string_lossy().into_owned();
+    // A missing checkout still gets Pull, Delete and Copy Branch Name; only the path actions need it.
+    let path = validate_path(&path).ok().map(|p| p.to_string_lossy().into_owned());
     if let Some(url) = &url { validate_url(url)?; }
     let id = uuid::Uuid::new_v4().to_string();
-    let menu = build_worktree_context_menu(&app, &id, url.as_deref()).map_err(|e| WtError::new("MENU_ERROR", e.to_string()))?;
+    let menu = build_worktree_context_menu(&app, &id, path.is_some(), url.as_deref()).map_err(|e| WtError::new("MENU_ERROR", e.to_string()))?;
     *WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorktreeMenu { id, repo: repo_name, branch, path, url });
 
     webview_window.popup_menu(&menu).map_err(|e| WtError {
@@ -2054,14 +2055,14 @@ pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::m
     let Some(WorktreeMenu { repo, branch: br, path: p, url: u, .. }) =
         take_worktree_menu(&mut WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()), menu_id) else { return };
     match action {
-        "ctx_open_editor" => {
+        "ctx_open_editor" => if let Some(p) = &p {
             let _ = std::process::Command::new("open")
-                .args(["-a", "Visual Studio Code", &p])
+                .args(["-a", "Visual Studio Code", p])
                 .spawn();
         }
-        "ctx_open_terminal" => {
+        "ctx_open_terminal" => if let Some(p) = &p {
             let _ = std::process::Command::new("open")
-                .args(["-a", "Terminal", &p])
+                .args(["-a", "Terminal", p])
                 .spawn();
         }
         "ctx_open_browser" => {
@@ -2069,7 +2070,7 @@ pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::m
                 let _ = std::process::Command::new("open").arg(url).spawn();
             }
         }
-        "ctx_copy_path" => {
+        "ctx_copy_path" => if let Some(p) = &p {
             let _ = app.emit("context_menu_action", serde_json::json!({
                 "action": "copy_path",
                 "value": &p,
@@ -2111,14 +2112,17 @@ pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::m
 fn build_worktree_context_menu(
     app: &tauri::AppHandle,
     menu_id: &str,
+    has_path: bool,
     url: Option<&str>,
 ) -> Result<Menu<tauri::Wry>, Box<dyn std::error::Error>> {
     let mut builder = MenuBuilder::new(app);
 
     // Open actions
-    let open_editor = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_editor"), "Open in Editor").build(app)?;
-    let open_terminal = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_terminal"), "Open in Terminal").build(app)?;
-    builder = builder.item(&open_editor).item(&open_terminal);
+    if has_path {
+        let open_editor = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_editor"), "Open in Editor").build(app)?;
+        let open_terminal = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_terminal"), "Open in Terminal").build(app)?;
+        builder = builder.item(&open_editor).item(&open_terminal);
+    }
 
     if url.is_some() {
         let open_browser = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_browser"), "Open in Browser").build(app)?;
@@ -2130,9 +2134,12 @@ fn build_worktree_context_menu(
     builder = builder.item(&sep1);
 
     // Copy actions
-    let copy_path = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_path"), "Copy Path").build(app)?;
+    if has_path {
+        let copy_path = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_path"), "Copy Path").build(app)?;
+        builder = builder.item(&copy_path);
+    }
     let copy_branch = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_branch"), "Copy Branch Name").build(app)?;
-    builder = builder.item(&copy_path).item(&copy_branch);
+    builder = builder.item(&copy_branch);
 
     if url.is_some() {
         let copy_url = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_url"), "Copy URL").build(app)?;
@@ -2171,7 +2178,7 @@ mod tests {
 
     #[test]
     fn popup_actions_only_consume_the_current_menu_once() {
-        let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:"/fixture/topic".into(), url:None });
+        let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:Some("/fixture/topic".into()), url:None });
         assert!(take_worktree_menu(&mut slot, "old").is_none());
         assert_eq!(take_worktree_menu(&mut slot, "current").unwrap().branch, "topic");
         assert!(take_worktree_menu(&mut slot, "current").is_none());
