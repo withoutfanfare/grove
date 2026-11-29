@@ -774,6 +774,30 @@ fn validate_branch_name(name: &str) -> WtResult<()> {
     Ok(())
 }
 
+fn add_args<'a>(repo_name: &'a str, branch: &'a str, base: Option<&'a str>, template: Option<&'a str>, force: bool) -> Vec<&'a str> {
+    let mut args = vec!["add"];
+
+    if force {
+        args.push("-f");
+    }
+
+    args.push(repo_name);
+    args.push(branch);
+
+    if let Some(b) = base {
+        args.push(b);
+    }
+
+    args.push("--json");
+
+    if let Some(t) = template {
+        args.push("-t");
+        args.push(t);
+    }
+
+    args
+}
+
 /// Create a new worktree
 ///
 /// Executes `wt add <repo> <branch> [base] --json` and parses the output.
@@ -795,25 +819,7 @@ pub fn create_worktree(
         validate_repo_name(t)?; // Template names use same validation as repos
     }
 
-    let mut args = vec!["add"];
-
-    if force {
-        args.push("-f");
-    }
-
-    args.push(repo_name);
-    args.push(branch);
-
-    if let Some(b) = base {
-        args.push(b);
-    }
-
-    args.push("--json");
-
-    if let Some(t) = template {
-        args.push("--template");
-        args.push(t);
-    }
+    let args = add_args(repo_name, branch, base, template, force);
 
     let (stdout, stderr) = execute_wt_with_stderr(app, &args)?;
 
@@ -2416,6 +2422,11 @@ pub fn register_repo(app: &tauri::AppHandle, path: &std::path::Path) -> WtResult
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn create_passes_a_supported_template_flag() {
+        assert_eq!(add_args("repo", "topic", Some("main"), Some("basic"), false), ["add", "repo", "topic", "main", "--json", "-t", "basic"]);
+    }
+
     #[test]
     fn lifecycle_hooks_have_a_longer_deadline_than_queries() {
         for op in ["add", "clone", "rm", "pull", "sync", "prune-execute"] {
