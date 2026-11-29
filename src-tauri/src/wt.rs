@@ -747,7 +747,7 @@ fn validate_branch_name(name: &str) -> WtResult<()> {
     // Allow alphanumeric, hyphens, underscores, dots, and forward slashes
     if !name
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
     {
         return Err(WtError::new(
             "INVALID_INPUT",
@@ -763,12 +763,9 @@ fn validate_branch_name(name: &str) -> WtResult<()> {
         ));
     }
 
-    // Prevent hidden directory traversal
-    if name.starts_with('.') || name.contains("..") {
-        return Err(WtError::new(
-            "INVALID_INPUT",
-            "Branch name cannot start with a dot or contain '..'",
-        ));
+    if name.contains("..") || name.ends_with('.') || name.split('/').any(|segment|
+        segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") || matches!(segment, "HEAD" | "refs")) {
+        return Err(WtError::new("INVALID_INPUT", "Branch name is not a valid Grove branch"));
     }
 
     Ok(())
@@ -2422,6 +2419,14 @@ pub fn register_repo(app: &tauri::AppHandle, path: &std::path::Path) -> WtResult
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn branch_validation_matches_cli_ref_rules() {
+        for name in ["é", "refs/main", "HEAD", "topic.lock/x", "a//b", "a/.b", "release.", "a/", "/a", "a+b", "a,b", "a@b", "a#b", "a=b", "a~b"] {
+            assert!(validate_branch_name(name).is_err(), "accepted {name}");
+        }
+        assert!(validate_branch_name("release/v1.2").is_ok());
+    }
+
     #[test]
     fn create_passes_a_supported_template_flag() {
         assert_eq!(add_args("repo", "topic", Some("main"), Some("basic"), false), ["add", "repo", "topic", "main", "--json", "-t", "basic"]);
