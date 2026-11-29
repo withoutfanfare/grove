@@ -363,32 +363,16 @@ pub(crate) fn validate_repo_name(name: &str) -> WtResult<()> {
     Ok(())
 }
 
-/// Execute a grove CLI command and return stdout.
-///
-/// Uses Tauri's sidecar API to execute the bundled grove binary.
-///
-/// # Memory Buffering Behaviour (H5)
-///
-/// This function buffers the entire command output in memory before returning.
-/// For typical wt operations, output is small (a few KB of JSON). However, for
-/// operations listing many worktrees or branches, output could grow larger.
-///
-/// Known limitations:
-/// - Very large outputs (>10MB) may cause increased memory usage
-/// - No streaming support - entire output must complete before processing
-/// - Progress events use a separate mechanism (emit_progress) for real-time feedback
-///
-/// # Timeout Behaviour (M5)
-///
-/// Commands are wrapped in a 5-minute timeout via `tokio::time::timeout`.
-/// This prevents indefinite hangs for long-running CLI operations.
-/// Users can still cancel multi-item operations from the frontend, which
-/// signals the operation token checked between items.
-///
-/// For operations requiring real-time progress, use the `*_with_progress` variants
-/// which emit events as work completes rather than buffering results.
-/// Sidecar command timeout (5 minutes).
+/// Bound observations to five minutes. Lifecycle hooks and database backups can take longer.
 const SIDECAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn sidecar_timeout(args: &[&str]) -> std::time::Duration {
+    match args.first().copied() {
+        Some("add" | "clone" | "rm" | "pull" | "pull-all" | "sync" | "prune" | "prune-execute" | "repair" | "register") =>
+            std::time::Duration::from_secs(2 * 60 * 60),
+        _ => SIDECAR_TIMEOUT,
+    }
+}
 
 pub(crate) fn execute_wt(app: &tauri::AppHandle, args: &[&str]) -> WtResult<String> {
     log::debug!("Executing sidecar: grove {}", args.join(" "));
@@ -402,9 +386,7 @@ pub(crate) fn execute_wt(app: &tauri::AppHandle, args: &[&str]) -> WtResult<Stri
         )
     })?;
     // Execute with timeout to prevent indefinite hangs
-    // Use a scoped thread to avoid "Cannot start a runtime from within a runtime"
-    // panics when called from spawn_blocking (which retains tokio runtime context)
-    let output = crate::process_runner::run(sidecar.args(args).into(), SIDECAR_TIMEOUT, MAX_OUTPUT_SIZE)?;
+    let output = crate::process_runner::run(sidecar.args(args).into(), sidecar_timeout(args), MAX_OUTPUT_SIZE)?;
 
     // H5: Check output size before processing to prevent memory exhaustion
     let total_output_size = output.stdout.len() + output.stderr.len();
@@ -471,7 +453,7 @@ fn execute_wt_with_stderr(app: &tauri::AppHandle, args: &[&str]) -> WtResult<(St
         )
     })?;
 
-    let output = crate::process_runner::run(sidecar.args(args).into(), SIDECAR_TIMEOUT, MAX_OUTPUT_SIZE)?;
+    let output = crate::process_runner::run(sidecar.args(args).into(), sidecar_timeout(args), MAX_OUTPUT_SIZE)?;
 
     let total_output_size = output.stdout.len() + output.stderr.len();
     if total_output_size > MAX_OUTPUT_SIZE {
@@ -634,9 +616,7 @@ fn execute_wt_json_result<T: serde::de::DeserializeOwned>(
     })?;
 
     // Execute with timeout to prevent indefinite hangs
-    // Use a scoped thread to avoid "Cannot start a runtime from within a runtime"
-    // panics when called from spawn_blocking (which retains tokio runtime context)
-    let output = crate::process_runner::run(sidecar.args(args).into(), SIDECAR_TIMEOUT, MAX_OUTPUT_SIZE)?;
+    let output = crate::process_runner::run(sidecar.args(args).into(), sidecar_timeout(args), MAX_OUTPUT_SIZE)?;
 
     let total_output_size = output.stdout.len() + output.stderr.len();
     if total_output_size > MAX_OUTPUT_SIZE {
@@ -2436,6 +2416,13 @@ pub fn register_repo(app: &tauri::AppHandle, path: &std::path::Path) -> WtResult
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lifecycle_hooks_have_a_longer_deadline_than_queries() {
+        for op in ["add", "clone", "rm", "pull", "sync", "prune-execute"] {
+            assert!(sidecar_timeout(&[op]) > sidecar_timeout(&["ls"]));
+        }
+    }
+
     #[test]
     fn pull_confirmation_rejects_changed_targets() {
         let confirmed = vec!["one".into(), "two".into()];
