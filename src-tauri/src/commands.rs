@@ -2003,6 +2003,22 @@ pub async fn refresh_tray_menu(app: tauri::AppHandle) -> Result<(), WtError> {
 
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 
+struct WorktreeMenu {
+    id: String,
+    repo: String,
+    branch: String,
+    path: String,
+    url: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref WORKTREE_MENU: std::sync::Mutex<Option<WorktreeMenu>> = Default::default();
+}
+
+fn take_worktree_menu(slot: &mut Option<WorktreeMenu>, id: &str) -> Option<WorktreeMenu> {
+    if slot.as_ref().is_some_and(|menu| menu.id == id) { slot.take() } else { None }
+}
+
 /// Show a native context menu for a worktree card.
 ///
 /// Creates a native right-click context menu with actions for the specified worktree.
@@ -2020,100 +2036,93 @@ pub async fn show_worktree_context_menu(
         message: "Main window not found".to_string(),
     })?;
 
-    let menu = build_worktree_context_menu(&app, &repo_name, &branch, &path, url.as_deref())
-        .map_err(|e| WtError {
-            code: "MENU_ERROR".to_string(),
-            message: format!("Failed to build context menu: {}", e),
-        })?;
-
-    let app_handle = app.clone();
-    let repo = repo_name.clone();
-    let br = branch.clone();
-    let p = path.clone();
-    let u = url.clone();
+    let path = validate_path(&path)?.to_string_lossy().into_owned();
+    if let Some(url) = &url { validate_url(url)?; }
+    let id = uuid::Uuid::new_v4().to_string();
+    let menu = build_worktree_context_menu(&app, &id, url.as_deref()).map_err(|e| WtError::new("MENU_ERROR", e.to_string()))?;
+    *WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorktreeMenu { id, repo: repo_name, branch, path, url });
 
     webview_window.popup_menu(&menu).map_err(|e| WtError {
         code: "MENU_ERROR".to_string(),
         message: format!("Failed to show context menu: {}", e),
     })?;
 
-    // Handle menu events via the app-level menu event handler
-    app_handle.on_menu_event(move |app, event| {
-        let id = event.id.0.as_str();
-        match id {
-            "ctx_open_editor" => {
-                let _ = std::process::Command::new("open")
-                    .args(["-a", "Visual Studio Code", &p])
-                    .spawn();
-            }
-            "ctx_open_terminal" => {
-                let _ = std::process::Command::new("open")
-                    .args(["-a", "Terminal", &p])
-                    .spawn();
-            }
-            "ctx_open_browser" => {
-                if let Some(ref url) = u {
-                    let _ = std::process::Command::new("open").arg(url).spawn();
-                }
-            }
-            "ctx_copy_path" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "copy_path",
-                    "value": &p,
-                }));
-            }
-            "ctx_copy_branch" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "copy_branch",
-                    "value": &br,
-                }));
-            }
-            "ctx_copy_url" => {
-                if let Some(ref url) = u {
-                    let _ = app.emit("context_menu_action", serde_json::json!({
-                        "action": "copy_url",
-                        "value": url,
-                    }));
-                }
-            }
-            "ctx_pull" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "pull",
-                    "repo": &repo,
-                    "branch": &br,
-                }));
-            }
-            "ctx_delete" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "delete",
-                    "repo": &repo,
-                    "branch": &br,
-                }));
-            }
-            _ => {}
-        }
-    });
-
     Ok(())
+}
+
+pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
+    let Some((menu_id, action)) = event.id.0.split_once(':') else { return };
+    let Some(WorktreeMenu { repo, branch: br, path: p, url: u, .. }) =
+        take_worktree_menu(&mut WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()), menu_id) else { return };
+    match action {
+        "ctx_open_editor" => {
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Visual Studio Code", &p])
+                .spawn();
+        }
+        "ctx_open_terminal" => {
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Terminal", &p])
+                .spawn();
+        }
+        "ctx_open_browser" => {
+            if let Some(ref url) = u {
+                let _ = std::process::Command::new("open").arg(url).spawn();
+            }
+        }
+        "ctx_copy_path" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "copy_path",
+                "value": &p,
+            }));
+        }
+        "ctx_copy_branch" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "copy_branch",
+                "value": &br,
+            }));
+        }
+        "ctx_copy_url" => {
+            if let Some(ref url) = u {
+                let _ = app.emit("context_menu_action", serde_json::json!({
+                    "action": "copy_url",
+                    "value": url,
+                }));
+            }
+        }
+        "ctx_pull" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "pull",
+                "repo": &repo,
+                "branch": &br,
+            }));
+        }
+        "ctx_delete" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "delete",
+                "repo": &repo,
+                "branch": &br,
+            }));
+        }
+        _ => {}
+    }
 }
 
 /// Build a native context menu for a worktree card.
 fn build_worktree_context_menu(
     app: &tauri::AppHandle,
-    _repo_name: &str,
-    _branch: &str,
-    _path: &str,
+    menu_id: &str,
     url: Option<&str>,
 ) -> Result<Menu<tauri::Wry>, Box<dyn std::error::Error>> {
     let mut builder = MenuBuilder::new(app);
 
     // Open actions
-    let open_editor = MenuItemBuilder::with_id("ctx_open_editor", "Open in Editor").build(app)?;
-    let open_terminal = MenuItemBuilder::with_id("ctx_open_terminal", "Open in Terminal").build(app)?;
+    let open_editor = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_editor"), "Open in Editor").build(app)?;
+    let open_terminal = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_terminal"), "Open in Terminal").build(app)?;
     builder = builder.item(&open_editor).item(&open_terminal);
 
     if url.is_some() {
-        let open_browser = MenuItemBuilder::with_id("ctx_open_browser", "Open in Browser").build(app)?;
+        let open_browser = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_browser"), "Open in Browser").build(app)?;
         builder = builder.item(&open_browser);
     }
 
@@ -2122,12 +2131,12 @@ fn build_worktree_context_menu(
     builder = builder.item(&sep1);
 
     // Copy actions
-    let copy_path = MenuItemBuilder::with_id("ctx_copy_path", "Copy Path").build(app)?;
-    let copy_branch = MenuItemBuilder::with_id("ctx_copy_branch", "Copy Branch Name").build(app)?;
+    let copy_path = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_path"), "Copy Path").build(app)?;
+    let copy_branch = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_branch"), "Copy Branch Name").build(app)?;
     builder = builder.item(&copy_path).item(&copy_branch);
 
     if url.is_some() {
-        let copy_url = MenuItemBuilder::with_id("ctx_copy_url", "Copy URL").build(app)?;
+        let copy_url = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_url"), "Copy URL").build(app)?;
         builder = builder.item(&copy_url);
     }
 
@@ -2136,8 +2145,8 @@ fn build_worktree_context_menu(
     builder = builder.item(&sep2);
 
     // Worktree actions
-    let pull = MenuItemBuilder::with_id("ctx_pull", "Pull").build(app)?;
-    let delete = MenuItemBuilder::with_id("ctx_delete", "Delete\u{2026}").build(app)?;
+    let pull = MenuItemBuilder::with_id(format!("{menu_id}:ctx_pull"), "Pull").build(app)?;
+    let delete = MenuItemBuilder::with_id(format!("{menu_id}:ctx_delete"), "Delete\u{2026}").build(app)?;
     builder = builder.item(&pull).item(&delete);
 
     Ok(builder.build()?)
@@ -2145,6 +2154,14 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn popup_actions_only_consume_the_current_menu_once() {
+        let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:"/fixture/topic".into(), url:None });
+        assert!(take_worktree_menu(&mut slot, "old").is_none());
+        assert_eq!(take_worktree_menu(&mut slot, "current").unwrap().branch, "topic");
+        assert!(take_worktree_menu(&mut slot, "current").is_none());
+    }
+
     #[test]
     fn watcher_reuses_the_confirmed_listing() {
         let known = vec!["/fixture/one".to_string()];

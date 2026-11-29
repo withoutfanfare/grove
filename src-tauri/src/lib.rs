@@ -142,6 +142,7 @@ pub fn run() {
 
             Ok(())
         })
+        .on_menu_event(commands::handle_worktree_menu_event)
         .invoke_handler(tauri::generate_handler![
             // Repository and worktree commands
             list_repositories,
