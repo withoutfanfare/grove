@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_safety::{
-    canonicalise_existing, delete_file, ensure_within_any_root, get_allowed_roots, get_file_meta,
+    canonicalise_existing, delete_file, ensure_within_root, get_file_meta,
     get_wt_config_dir, read_text_file, validate_hook_filename, write_text_file_atomic,
 };
 use crate::types::WtError;
@@ -158,29 +158,16 @@ pub struct HookScriptContents {
 /// 1. GROVE_HOOKS_DIR environment variable
 /// 2. ~/.grove/hooks (default)
 pub fn get_hooks_dir(config_hooks_dir: Option<&str>) -> Result<PathBuf, WtError> {
-    // First check config-provided hooks dir
-    if let Some(dir) = config_hooks_dir {
-        let path = PathBuf::from(dir);
-        if path.exists() {
-            return path.canonicalize().map_err(|e| {
-                WtError::new("IO_ERROR", format!("Failed to resolve hooks directory: {}", e))
-            });
-        }
+    let dir = match config_hooks_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => std::env::var_os("GROVE_HOOKS_DIR").filter(|dir| !dir.is_empty())
+            .map(PathBuf::from).unwrap_or(get_wt_config_dir()?.join("hooks")),
+    };
+    if dir.exists() {
+        dir.canonicalize().map_err(|e| WtError::new("IO_ERROR", e.to_string()))
+    } else {
+        Ok(dir)
     }
-
-    // Check environment variable
-    if let Ok(dir) = std::env::var("GROVE_HOOKS_DIR") {
-        let path = PathBuf::from(dir);
-        if path.exists() {
-            return path.canonicalize().map_err(|e| {
-                WtError::new("IO_ERROR", format!("Failed to resolve hooks directory: {}", e))
-            });
-        }
-    }
-
-    // Default to ~/.grove/hooks
-    let default = get_wt_config_dir()?.join("hooks");
-    Ok(default)
 }
 
 // ============================================================================
@@ -365,6 +352,7 @@ pub fn list_hooks(
     hooks_dir: Option<&str>,
     repo_name: Option<&str>,
 ) -> Result<Vec<HookScriptMeta>, WtError> {
+    if let Some(repo) = repo_name { crate::wt::validate_repo_name(repo)?; }
     let dir = get_hooks_dir(hooks_dir)?;
     
     if !dir.exists() {
@@ -386,15 +374,9 @@ pub fn list_hooks(
 // ============================================================================
 
 /// Read a hook script's contents.
-pub fn read_hook(path: &str, herd_root: Option<&str>) -> Result<HookScriptContents, WtError> {
-    let canonical = canonicalise_existing(path)?;
-    
-    // Validate the path is within allowed roots
-    let roots = get_allowed_roots(herd_root)?;
-    ensure_within_any_root(&canonical, &roots)?;
+pub fn read_hook(path: &str, hooks_dir: Option<&str>) -> Result<HookScriptContents, WtError> {
+    let (canonical, event, scope, repo) = resolve_hook(path, hooks_dir)?;
 
-    // Determine event and scope from path
-    let (event, scope, repo) = parse_hook_path(&canonical)?;
     
     let name = canonical
         .file_name()
@@ -422,58 +404,38 @@ pub fn read_hook(path: &str, herd_root: Option<&str>) -> Result<HookScriptConten
     })
 }
 
-/// Parse a hook path to determine its event, scope, and repo.
-fn parse_hook_path(path: &Path) -> Result<(HookEvent, HookScope, Option<String>), WtError> {
-    let path_str = path.to_string_lossy();
-    
-    for event in HookEvent::all() {
-        let event_name = event.as_str();
-        let d_dir = format!("{}.d", event_name);
-
-        if path_str.contains(&d_dir) {
-            // It's a .d script
-            // Check if it's repo-specific by looking at the parent directory
-            if let Some(parent) = path.parent() {
-                let parent_name = parent.file_name()
-                    .map(|n| n.to_string_lossy().to_string());
-                
-                if let Some(ref pname) = parent_name {
-                    if pname == &d_dir {
-                        // Global .d script
-                        return Ok((*event, HookScope::GlobalD, None));
-                    } else if parent.parent()
-                        .and_then(|gp| gp.file_name())
-                        .map(|n| n.to_string_lossy().to_string())
-                        .as_ref() == Some(&d_dir)
-                    {
-                        // Repo-specific .d script
-                        return Ok((*event, HookScope::RepoD, parent_name));
-                    }
+/// Resolve and classify an existing script under the configured hooks directory.
+fn resolve_hook(path: &str, hooks_dir: Option<&str>) -> Result<(PathBuf, HookEvent, HookScope, Option<String>), WtError> {
+    let root = get_hooks_dir(hooks_dir)?;
+    let canonical = canonicalise_existing(path)?;
+    let relative = canonical.strip_prefix(&root)
+        .map_err(|_| WtError::new("PERMISSION_DENIED", "File is outside the configured hooks directory"))?;
+    let parts: Vec<_> = relative.iter().map(|part| part.to_str().unwrap_or("")).collect();
+    if canonical.is_file() && !should_exclude_hook_file(&canonical) {
+        for &event in HookEvent::all() {
+            let group = format!("{}.d", event.as_str());
+            match parts.as_slice() {
+                [single] if *single == event.as_str() => return Ok((canonical, event, HookScope::Single, None)),
+                [dir, _] if *dir == group => return Ok((canonical, event, HookScope::GlobalD, None)),
+                [dir, repo, _] if *dir == group => {
+                    crate::wt::validate_repo_name(repo)?;
+                    let repo = (*repo).to_string();
+                    return Ok((canonical, event, HookScope::RepoD, Some(repo)));
                 }
+                _ => {}
             }
-        } else if path_str.ends_with(event_name) || path_str.contains(&format!("/{}", event_name)) {
-            // Single hook
-            return Ok((*event, HookScope::Single, None));
         }
     }
-
-    Err(WtError::new(
-        "INVALID_PATH",
-        "Could not determine hook event from path",
-    ))
+    Err(WtError::new("INVALID_PATH", "File is not a lifecycle hook"))
 }
 
 /// Write a hook script.
 pub fn write_hook(
     path: &str,
     content: &str,
-    herd_root: Option<&str>,
+    hooks_dir: Option<&str>,
 ) -> Result<(), WtError> {
-    let canonical = canonicalise_existing(path)?;
-    
-    // Validate the path is within allowed roots
-    let roots = get_allowed_roots(herd_root)?;
-    ensure_within_any_root(&canonical, &roots)?;
+    let (canonical, ..) = resolve_hook(path, hooks_dir)?;
 
     // Write with executable permissions (0755) and backup
     write_text_file_atomic(&canonical, content, 0o755, true)?;
@@ -489,7 +451,6 @@ pub fn create_hook(
     repo_name: Option<&str>,
     file_name: &str,
     content: &str,
-    herd_root: Option<&str>,
 ) -> Result<HookScriptMeta, WtError> {
     let dir = get_hooks_dir(hooks_dir)?;
     
@@ -505,6 +466,7 @@ pub fn create_hook(
             let repo = repo_name.ok_or_else(|| {
                 WtError::new("INVALID_INPUT", "Repository name required for repo-specific hooks")
             })?;
+            crate::wt::validate_repo_name(repo)?;
             dir.join(format!("{}.d", event.as_str())).join(repo).join(file_name)
         }
     };
@@ -517,19 +479,21 @@ pub fn create_hook(
         ));
     }
 
-    // Validate the path is within allowed roots
-    let roots = get_allowed_roots(herd_root)?;
-    if let Some(parent) = path.parent() {
-        // Create parent directories if needed
-        fs::create_dir_all(parent).map_err(|e| {
-            WtError::new("IO_ERROR", format!("Failed to create hook directory: {}", e))
-        })?;
-        
-        let canonical_parent = parent.canonicalize().map_err(|e| {
-            WtError::new("IO_ERROR", format!("Failed to canonicalize parent: {}", e))
-        })?;
-        ensure_within_any_root(&canonical_parent, &roots)?;
+    let io_error = |e: std::io::Error| WtError::new("IO_ERROR", e.to_string());
+    fs::create_dir_all(&dir).map_err(io_error)?;
+    let root = dir.canonicalize().map_err(io_error)?;
+    let mut parent = root.clone();
+    for part in path.parent().unwrap().strip_prefix(&dir).unwrap() {
+        parent.push(part);
+        match fs::create_dir(&parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_error(e)),
+        }
+        parent = parent.canonicalize().map_err(io_error)?;
+        ensure_within_root(&parent, &root)?;
     }
+    let path = parent.join(path.file_name().unwrap());
 
     // Write the hook with executable permissions
     write_text_file_atomic(&path, content, 0o755, false)?;
@@ -542,12 +506,8 @@ pub fn create_hook(
 }
 
 /// Delete a hook script.
-pub fn delete_hook(path: &str, herd_root: Option<&str>) -> Result<(), WtError> {
-    let canonical = canonicalise_existing(path)?;
-    
-    // Validate the path is within allowed roots
-    let roots = get_allowed_roots(herd_root)?;
-    ensure_within_any_root(&canonical, &roots)?;
+pub fn delete_hook(path: &str, hooks_dir: Option<&str>) -> Result<(), WtError> {
+    let (canonical, ..) = resolve_hook(path, hooks_dir)?;
 
     delete_file(&canonical)
 }
@@ -556,16 +516,11 @@ pub fn delete_hook(path: &str, herd_root: Option<&str>) -> Result<(), WtError> {
 pub fn rename_hook(
     path: &str,
     new_file_name: &str,
-    herd_root: Option<&str>,
+    hooks_dir: Option<&str>,
 ) -> Result<HookScriptMeta, WtError> {
-    let canonical = canonicalise_existing(path)?;
-    
-    // Validate the path is within allowed roots
-    let roots = get_allowed_roots(herd_root)?;
-    ensure_within_any_root(&canonical, &roots)?;
+    let (canonical, event, scope, repo) = resolve_hook(path, hooks_dir)?;
 
     // Determine if this is a .d script for validation
-    let (event, scope, repo) = parse_hook_path(&canonical)?;
     let is_d_script = matches!(scope, HookScope::GlobalD | HookScope::RepoD);
     validate_hook_filename(new_file_name, is_d_script)?;
 
@@ -598,13 +553,9 @@ pub fn rename_hook(
 pub fn set_hook_executable(
     path: &str,
     executable: bool,
-    herd_root: Option<&str>,
+    hooks_dir: Option<&str>,
 ) -> Result<HookScriptMeta, WtError> {
-    let canonical = canonicalise_existing(path)?;
-    
-    // Validate the path is within allowed roots
-    let roots = get_allowed_roots(herd_root)?;
-    ensure_within_any_root(&canonical, &roots)?;
+    let (canonical, event, scope, repo) = resolve_hook(path, hooks_dir)?;
 
     let metadata = fs::metadata(&canonical).map_err(|e| {
         WtError::new("IO_ERROR", format!("Failed to read file metadata: {}", e))
@@ -627,7 +578,6 @@ pub fn set_hook_executable(
     })?;
 
     // Return updated metadata
-    let (event, scope, repo) = parse_hook_path(&canonical)?;
     create_hook_meta(&canonical, event, scope, repo)
         .ok_or_else(|| WtError::new("IO_ERROR", "Failed to read hook after permission change"))
 }
@@ -636,14 +586,11 @@ pub fn set_hook_executable(
 pub fn set_hook_executable(
     path: &str,
     _executable: bool,
-    herd_root: Option<&str>,
+    hooks_dir: Option<&str>,
 ) -> Result<HookScriptMeta, WtError> {
     // On non-Unix, we can't change executable bit, just return current state
-    let canonical = canonicalise_existing(path)?;
-    let roots = get_allowed_roots(herd_root)?;
-    ensure_within_any_root(&canonical, &roots)?;
+    let (canonical, event, scope, repo) = resolve_hook(path, hooks_dir)?;
 
-    let (event, scope, repo) = parse_hook_path(&canonical)?;
     create_hook_meta(&canonical, event, scope, repo)
         .ok_or_else(|| WtError::new("IO_ERROR", "Failed to read hook"))
 }
@@ -693,6 +640,22 @@ set -e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_hook_location_is_preserved_before_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("custom-hooks");
+        assert_eq!(get_hooks_dir(root.to_str()).unwrap(), root);
+    }
+
+    #[test]
+    fn only_registered_hook_shapes_are_editable() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("notes");
+        fs::write(&note, "original").unwrap();
+        assert!(write_hook(note.to_str().unwrap(), "edited", dir.path().to_str()).is_err());
+        assert_eq!(fs::read_to_string(note).unwrap(), "original");
+    }
 
     #[test]
     fn test_hook_event_as_str() {

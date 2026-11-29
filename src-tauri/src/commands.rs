@@ -1523,8 +1523,7 @@ pub async fn read_hook(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::read_hook(&path, herd_root.as_deref())
+        hooks_fs::read_hook(&path, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1542,8 +1541,7 @@ pub async fn write_hook(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::write_hook(&path, &content, herd_root.as_deref())
+        hooks_fs::write_hook(&path, &content, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1565,7 +1563,6 @@ pub async fn create_hook(
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
         let hooks_dir = config.hooks_dir;
-        let herd_root = config.herd_root;
         hooks_fs::create_hook(
             hooks_dir.as_deref(),
             event,
@@ -1573,7 +1570,6 @@ pub async fn create_hook(
             repo_name.as_deref(),
             &file_name,
             &content,
-            herd_root.as_deref(),
         )
     })
     .await
@@ -1588,8 +1584,7 @@ pub async fn delete_hook(path: String, app: tauri::AppHandle) -> Result<(), WtEr
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::delete_hook(&path, herd_root.as_deref())
+        hooks_fs::delete_hook(&path, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1607,8 +1602,7 @@ pub async fn rename_hook(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::rename_hook(&path, &new_file_name, herd_root.as_deref())
+        hooks_fs::rename_hook(&path, &new_file_name, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1626,8 +1620,7 @@ pub async fn set_hook_executable(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::set_hook_executable(&path, executable, herd_root.as_deref())
+        hooks_fs::set_hook_executable(&path, executable, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
