@@ -2217,6 +2217,10 @@ pub fn clone_repository(
     name: Option<&str>,
     default_branch: Option<&str>,
 ) -> WtResult<CloneResult> {
+    execute_wt_json_result(app, &clone_args(url, name, default_branch)?)
+}
+
+fn clone_args<'a>(url: &'a str, name: Option<&'a str>, default_branch: Option<&'a str>) -> WtResult<Vec<&'a str>> {
     validate_git_url(url)?;
 
     if let Some(n) = name {
@@ -2229,19 +2233,16 @@ pub fn clone_repository(
 
     let mut args = vec!["clone", url];
 
-    if let Some(n) = name {
-        args.push(n);
+    if name.is_some() || default_branch.is_some() {
+        args.push(name.unwrap_or(""));
     }
-
     if let Some(b) = default_branch {
-        args.push("--branch");
         args.push(b);
     }
 
     args.push("--json");
 
-    // Clone can take a long time - use execute_wt_json_result for graceful error handling
-    execute_wt_json_result(app, &args)
+    Ok(args)
 }
 
 /// Repair a repository
@@ -2475,6 +2476,16 @@ mod tests {
             overlapping
         });
         assert_eq!(results, vec![0; 8]);
+    }
+
+    #[test]
+    fn clone_branch_is_the_third_positional_argument() {
+        let url = "https://example.test/sample.git";
+        assert_eq!(clone_args(url, Some("work"), Some("develop")).unwrap(),
+            ["clone", url, "work", "develop", "--json"]);
+        assert_eq!(clone_args(url, None, Some("develop")).unwrap(),
+            ["clone", url, "", "develop", "--json"]);
+        assert_eq!(clone_args(url, None, None).unwrap(), ["clone", url, "--json"]);
     }
 
     #[test]
