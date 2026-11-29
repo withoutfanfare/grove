@@ -31,6 +31,16 @@ const tabs: { id: HelpTab; label: string }[] = [
   { id: 'shortcuts', label: 'Shortcuts' },
 ]
 
+function navigateTabs(event: KeyboardEvent, index: number) {
+  const next = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+    Home: 0, End: tabs.length - 1 }[event.key]
+  if (next === undefined) return
+  event.preventDefault()
+  activeTab.value = tabs[next].id
+  const buttons = (event.currentTarget as HTMLElement).parentElement?.querySelectorAll('button')
+  buttons?.[next].focus()
+}
+
 // Keyboard shortcuts data
 const shortcuts = [
   { keys: ['⌘', 'N'], action: 'Create new worktree' },
@@ -39,13 +49,20 @@ const shortcuts = [
   { keys: ['⌘', 'M'], action: 'Repository management' },
   { keys: ['⌘', 'K'], action: 'Command palette' },
   { keys: ['⌘', '0'], action: 'Go to Overview' },
-  { keys: ['⌘', 'P'], action: 'Pull all worktrees' },
+  { keys: ['⌘', 'F'], action: 'Focus search' },
+  { keys: ['/'], action: 'Focus search from the worktree list' },
+  { keys: ['?'], action: 'Open Help' },
+  { keys: ['⌘', 'B'], action: 'Open focused worktree in browser' },
+  { keys: ['⌘', 'C'], action: 'Copy worktree path' },
+  { keys: ['⌘', '⇧', 'C'], action: 'Copy branch name' },
+  { keys: ['⌘', '⌥', 'C'], action: 'Copy worktree URL' },
+  { keys: ['⌘', '⇧', 'D'], action: 'Copy cd command' },
   { keys: ['⌘', 'O'], action: 'Open focused worktree in editor' },
   { keys: ['⌘', 'T'], action: 'Open focused worktree in terminal' },
   { keys: ['⌘', '⏎'], action: 'Quick Launch (editor, terminal, browser)' },
   { keys: ['Esc'], action: 'Close modal / Clear search' },
   { keys: ['↑', '↓'], action: 'Navigate repository list' },
-  { keys: ['1-9'], action: 'Quick-select repository by position' },
+  { keys: ['⌘', '1-9'], action: 'Quick-select repository by position' },
   { keys: ['Enter'], action: 'Select focused repository' },
   { keys: ['J'], action: 'Select next worktree' },
   { keys: ['K'], action: 'Select previous worktree' },
@@ -78,10 +95,16 @@ async function openExternalDocs() {
 
     <div class="flex flex-col h-[500px]">
       <!-- Tab Navigation -->
-      <div class="flex items-center gap-1 pb-4 border-b border-white/[0.04] overflow-x-auto">
+      <div role="tablist" aria-label="Help topics" class="flex items-center gap-1 pb-4 border-b border-white/[0.04] overflow-x-auto">
         <button
-          v-for="tab in tabs"
+          v-for="(tab, index) in tabs"
           :key="tab.id"
+          :id="`help-tab-${tab.id}`"
+          role="tab"
+          :aria-selected="activeTab === tab.id"
+          :tabindex="activeTab === tab.id ? 0 : -1"
+          aria-controls="help-panel"
+          @keydown="navigateTabs($event, index)"
           :class="[
             'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0',
             activeTab === tab.id
@@ -95,7 +118,7 @@ async function openExternalDocs() {
       </div>
 
       <!-- Tab Content -->
-      <div class="flex-1 overflow-y-auto pt-4 pr-2 help-scroll">
+      <div id="help-panel" role="tabpanel" :aria-labelledby="`help-tab-${activeTab}`" tabindex="0" class="flex-1 overflow-y-auto pt-4 pr-2 help-scroll">
         <!-- Getting Started -->
         <div v-if="activeTab === 'getting-started'" class="prose-help">
           <h2>Welcome to Grove</h2>
@@ -111,8 +134,7 @@ async function openExternalDocs() {
 
           <h3>Prerequisites</h3>
           <p>Before using Grove, you need at least one repository registered with <code>grove</code>:</p>
-          <pre><code>cd /path/to/your/repo
-grove setup</code></pre>
+          <pre><code>grove register /path/to/your/repo</code></pre>
           <p>The <code>grove</code> CLI is bundled with the app — no separate installation required.</p>
 
           <h3>Health Grades</h3>
@@ -145,7 +167,7 @@ grove setup</code></pre>
           <h3>Troubleshooting</h3>
           <p><strong>No repositories showing?</strong></p>
           <ul>
-            <li>Register repositories using <code>grove setup</code> in each repo's directory</li>
+            <li>Drop the repository folder into Grove or run <code>grove register &lt;path&gt;</code></li>
             <li>Click the refresh button in the header or press <kbd>⌘R</kbd></li>
             <li>Run <code>grove repos</code> in your terminal to verify registered repositories</li>
           </ul>
@@ -164,7 +186,7 @@ grove setup</code></pre>
           <h3>Dashboard Layout</h3>
           <p>The main interface is divided into three areas:</p>
           <ul>
-            <li><strong>Sidebar</strong> — Repository list with worktree counts, recent worktrees tab, and quick-select shortcuts (1-9)</li>
+            <li><strong>Sidebar</strong> — Repository list with worktree counts, recent worktrees tab, and quick-select shortcuts (⌘1–9)</li>
             <li><strong>Header</strong> — Repository name, search bar, and action buttons (Pull All, Health, Prune, Create)</li>
             <li><strong>Main Panel</strong> — Worktree cards that expand to show detailed information</li>
           </ul>
@@ -422,7 +444,7 @@ echo "Docker services removed for $WT_BRANCH"</code></pre>
           </div>
 
           <p class="text-xs text-text-muted mt-4">
-            Tip: Most shortcuts work when no modal is open. Press <SKbd>?</SKbd> anywhere to see this list.
+            Tip: Most shortcuts work when no modal is open. Press <SKbd>?</SKbd> from the dashboard to see this list.
           </p>
         </div>
       </div>
