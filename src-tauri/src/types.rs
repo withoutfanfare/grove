@@ -1111,27 +1111,6 @@ pub struct DiffStats {
 }
 
 // ============================================================================
-// Worktree Template Types
-// ============================================================================
-
-/// A worktree creation template
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorktreeTemplate {
-    /// Template name (e.g., "feature")
-    pub name: String,
-    /// Branch prefix (e.g., "feature/")
-    pub branch_prefix: String,
-    /// Default base branch (e.g., "origin/main")
-    pub default_base: String,
-    /// Optional post-create script
-    #[serde(default)]
-    pub post_create_script: Option<String>,
-    /// Whether this is a built-in template
-    #[serde(default)]
-    pub builtin: bool,
-}
-
-// ============================================================================
 // Configuration Types (M20)
 // ============================================================================
 

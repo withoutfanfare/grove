@@ -19,8 +19,7 @@ use uuid::Uuid;
 use crate::operation_state;
 use crate::types::{
     BranchesResult, CloneResult, CreateWorktreeResult, HealthResult, OperationProgressEvent,
-    OperationState, OperationStatus, PersistentOperationType, PruneResult, PruneSummary,
-    PrunedBranch, PullAllResult, PullAllSummary, PullAllWorktree, PullResult, RecentWorktree,
+    OperationState, OperationStatus, PersistentOperationType, PruneResult, PullAllResult, PullAllSummary, PullAllWorktree, PullResult, RecentWorktree,
     RemoveSelectedItem, RemoveSelectedResult, RemoveSelectedSummary, RemoveWorktreeResult,
     RepairResult, Repository, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WtError,
     WtResult,
@@ -286,25 +285,6 @@ impl Drop for CancellationToken {
                     *active = None;
                 }
             }
-        }
-    }
-}
-
-/// Request cancellation of the currently active operation.
-/// This is called from the frontend when user clicks cancel.
-pub fn request_cancel() {
-    let active_id = match ACTIVE_OPERATION_ID.lock() {
-        Ok(active) => active.clone(),
-        Err(e) => e.into_inner().clone(),
-    };
-
-    if let Some(id) = active_id {
-        let tokens = match OPERATION_TOKENS.lock() {
-            Ok(t) => t,
-            Err(e) => e.into_inner(),
-        };
-        if let Some(token) = tokens.get(&id) {
-            token.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -1072,7 +1052,7 @@ pub fn switch_service_worktree(
 /// Executes `wt prune <repo> --json` and parses the output.
 /// Use force=true to delete merged branches.
 ///
-/// Note: Prefer `prune_with_progress()` for UI operations that need progress feedback.
+/// Desktop cleanup is handled by the confirmed prune plan.
 #[allow(dead_code)]
 pub fn prune_repo(app: &tauri::AppHandle, repo_name: &str, force: bool) -> WtResult<PruneResult> {
     validate_repo_name(repo_name)?;
@@ -1094,7 +1074,7 @@ pub fn prune_repo(app: &tauri::AppHandle, repo_name: &str, force: bool) -> WtRes
 ///
 /// Executes `wt pull-all <repo> --json` and parses the output.
 ///
-/// Note: Prefer `pull_all_with_progress()` for UI operations that need progress feedback.
+/// Note: Prefer `pull_all_with_progress_identified()` for UI operations that need progress feedback.
 #[allow(dead_code)]
 pub fn pull_all(app: &tauri::AppHandle, repo_name: &str) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
@@ -1334,7 +1314,7 @@ pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
         return Ok(summarise_removals(repo_name, vec![]));
     }
 
-    // Registers globally and becomes the active operation; request_cancel() flips it.
+    // Registers globally and becomes the active operation; a cancellation request with its ID flips it.
     let cancel_token = CancellationToken::identified(operation_id)?;
 
     // Emit initial "pending" for all items so the panel shows the full list.
@@ -1824,210 +1804,6 @@ fn build_pull_all_result_from_state(state: &crate::types::OperationState) -> Pul
             up_to_date,
             cancelled,
         },
-    }
-}
-
-/// Prune repository with progress events
-///
-/// First prunes stale refs, then iterates through merged branches
-/// and emits progress events for each one. Supports cancellation via
-/// per-operation cancellation tokens.
-pub fn prune_with_progress_identified(repo_name: &str,
-    force: bool,
-    app: &tauri::AppHandle, operation_id: &str) -> WtResult<PruneResult> {
-    validate_repo_name(repo_name)?;
-
-    // H2: Create a cancellation token for this operation
-    let cancel_token = CancellationToken::identified(operation_id)?;
-
-    // First, do a dry-run to get the list of branches that will be affected
-    // We parse the --json output to get the expected branches
-    let dry_run_args = vec!["prune", repo_name, "--json"];
-    let dry_run_output = execute_wt(app, &dry_run_args);
-
-    // H1: Parse the dry run using robust JSON extraction
-    let preview: Option<PruneResult> = match dry_run_output {
-        Ok(output) => extract_json_object::<PruneResult>(&output).ok(),
-        Err(_) => None,
-    };
-
-    let merged_branches = preview
-        .as_ref()
-        .map(|p| p.merged_branches.clone())
-        .unwrap_or_default();
-    let stale_refs_pruned = preview.as_ref().map(|p| p.stale_refs_pruned).unwrap_or(0);
-
-    let total = merged_branches.len() as u32;
-    let mut processed_branches: Vec<PrunedBranch> = Vec::new();
-
-    if total == 0 {
-        // No merged branches to process, just return the result
-        return Ok(PruneResult {
-            repo: repo_name.to_string(),
-            stale_refs_pruned,
-            merged_branches: vec![],
-            summary: PruneSummary {
-                branches_found: 0,
-                branches_deleted: 0,
-            },
-        });
-    }
-
-    // If force is true, we need to actually delete the branches
-    if force {
-        // H2: Check for cancellation before starting the force operation
-        if cancel_token.is_cancelled() {
-            // Emit cancelled status for all branches
-            for (i, branch) in merged_branches.iter().enumerate() {
-                let current = (i + 1) as u32;
-                emit_progress(
-                    app,
-                    "prune",
-                    current,
-                    total,
-                    &branch.name,
-                    "cancelled",
-                    Some("operation cancelled".to_string()),
-                );
-            }
-            return Ok(PruneResult {
-                repo: repo_name.to_string(),
-                stale_refs_pruned,
-                merged_branches: merged_branches
-                    .into_iter()
-                    .map(|b| PrunedBranch {
-                        name: b.name,
-                        deleted: false,
-                        reason: "cancelled".to_string(),
-                    })
-                    .collect(),
-                summary: PruneSummary {
-                    branches_found: total,
-                    branches_deleted: 0,
-                },
-            });
-        }
-
-        // Execute the actual prune with force flag
-        let mut args = vec!["prune", "-f"];
-        args.push(repo_name);
-        args.push("--json");
-
-        // Emit progress for each expected branch
-        for (i, branch) in merged_branches.iter().enumerate() {
-            // H2: Check for cancellation at each iteration
-            if cancel_token.is_cancelled() {
-                // Emit cancelled status for remaining branches
-                for (j, remaining_branch) in merged_branches.iter().enumerate().skip(i) {
-                    let current = (j + 1) as u32;
-                    emit_progress(
-                        app,
-                        "prune",
-                        current,
-                        total,
-                        &remaining_branch.name,
-                        "cancelled",
-                        Some("operation cancelled".to_string()),
-                    );
-                }
-                // Count deleted branches before moving
-                let branches_deleted =
-                    processed_branches.iter().filter(|b| b.deleted).count() as u32;
-                // Return partial results
-                return Ok(PruneResult {
-                    repo: repo_name.to_string(),
-                    stale_refs_pruned,
-                    merged_branches: processed_branches,
-                    summary: PruneSummary {
-                        branches_found: total,
-                        branches_deleted,
-                    },
-                });
-            }
-
-            let current = (i + 1) as u32;
-            emit_progress(
-                app,
-                "prune",
-                current,
-                total,
-                &branch.name,
-                "in_progress",
-                Some("deleting merged branch".to_string()),
-            );
-        }
-
-        let output = execute_wt(app, &args)?;
-
-        // H1: Parse the actual result using robust JSON extraction
-        let result: PruneResult = extract_json_object(&output)?;
-
-        // Emit completion events for each branch
-        for (i, branch) in result.merged_branches.iter().enumerate() {
-            let current = (i + 1) as u32;
-            let status = if branch.deleted { "success" } else { "skipped" };
-            let details = if branch.deleted {
-                Some("deleted".to_string())
-            } else {
-                Some(branch.reason.clone())
-            };
-            emit_progress(app, "prune", current, total, &branch.name, status, details);
-            processed_branches.push(branch.clone());
-        }
-
-        Ok(result)
-    } else {
-        // Dry run mode - just report what would be deleted
-        for (i, branch) in merged_branches.iter().enumerate() {
-            // H2: Check for cancellation at each iteration in dry-run mode
-            if cancel_token.is_cancelled() {
-                // Emit cancelled status for remaining branches
-                for (j, remaining_branch) in merged_branches.iter().enumerate().skip(i) {
-                    let current = (j + 1) as u32;
-                    emit_progress(
-                        app,
-                        "prune",
-                        current,
-                        total,
-                        &remaining_branch.name,
-                        "cancelled",
-                        Some("operation cancelled".to_string()),
-                    );
-                }
-                // Return partial results
-                return Ok(PruneResult {
-                    repo: repo_name.to_string(),
-                    stale_refs_pruned,
-                    merged_branches: processed_branches,
-                    summary: PruneSummary {
-                        branches_found: total,
-                        branches_deleted: 0,
-                    },
-                });
-            }
-
-            let current = (i + 1) as u32;
-            emit_progress(
-                app,
-                "prune",
-                current,
-                total,
-                &branch.name,
-                "pending",
-                Some(format!("would delete: {}", branch.reason)),
-            );
-            processed_branches.push(branch.clone());
-        }
-
-        Ok(PruneResult {
-            repo: repo_name.to_string(),
-            stale_refs_pruned,
-            merged_branches: processed_branches,
-            summary: PruneSummary {
-                branches_found: total,
-                branches_deleted: 0,
-            },
-        })
     }
 }
 
@@ -2989,23 +2765,6 @@ Some trailing text that isn't JSON"#;
         assert_eq!(parsed.summary.succeeded, 1);
     }
 }
-
-pub fn pull_selected_with_progress(repo_name: &str,
-    branches: Vec<String>,
-    app: &tauri::AppHandle) -> WtResult<PullAllResult> { pull_selected_with_progress_identified(repo_name, branches, app, &Uuid::new_v4().to_string()) }
-
-pub fn remove_selected_with_progress(app: &tauri::AppHandle,
-    repo_name: &str,
-    branches: Vec<String>,
-    delete_branch: bool,
-    drop_db: bool,
-    skip_backup: bool) -> WtResult<RemoveSelectedResult> { remove_selected_with_progress_identified(app, repo_name, branches, delete_branch, drop_db, skip_backup, &Uuid::new_v4().to_string()) }
-
-pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResult<PullAllResult> { pull_all_with_progress_identified(repo_name, app, &Uuid::new_v4().to_string(), None) }
-
-pub fn prune_with_progress(repo_name: &str,
-    force: bool,
-    app: &tauri::AppHandle) -> WtResult<PruneResult> { prune_with_progress_identified(repo_name, force, app, &Uuid::new_v4().to_string()) }
 
 fn save_checkpoint(app: &tauri::AppHandle, state: &crate::types::OperationState) {
     if let Err(error) = operation_state::save_state(state) {
