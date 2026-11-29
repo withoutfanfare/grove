@@ -2181,12 +2181,26 @@ pub fn register_repo(app: &tauri::AppHandle, path: &std::path::Path) -> WtResult
     let path_str = path.to_str().ok_or_else(|| {
         WtError::new("INVALID_PATH", "Path contains non-UTF-8 characters")
     })?;
-    execute_wt(app, &["register", path_str])?;
-    Ok(())
+    let output = execute_wt(app, &["register", path_str, "--json"])?;
+    registration_result(&output)
+}
+
+fn registration_result(output: &str) -> WtResult<()> {
+    #[derive(Deserialize)]
+    struct Receipt { success: bool }
+    if extract_json_object::<Receipt>(output)?.success { Ok(()) }
+    else { Err(WtError::new("REGISTER_FAILED", "The CLI could not register this repository")) }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn registration_requires_a_successful_cli_receipt() {
+        assert!(registration_result(r#"{"success":true,"repo":"fixture","path":"/fixture"}"#).is_ok());
+        assert!(registration_result(r#"{"success":false}"#).is_err());
+        assert!(registration_result("not a CLI receipt").is_err());
+    }
+
     #[test]
     fn branch_validation_matches_cli_ref_rules() {
         for name in ["é", "refs/main", "HEAD", "topic.lock/x", "a//b", "a/.b", "release.", "a/", "/a", "a+b", "a,b", "a@b", "a#b", "a=b", "a~b"] {
