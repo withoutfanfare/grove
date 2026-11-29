@@ -231,10 +231,14 @@ pub struct CancellationToken {
 }
 
 impl CancellationToken {
+    pub(crate) fn single() -> WtResult<Self> {
+        Self::identified(&Uuid::new_v4().to_string())
+    }
+
     fn identified(id: &str) -> WtResult<Self> {
         Uuid::parse_str(id).map_err(|_| WtError::new("INVALID_OPERATION_ID", "Operation ID must be a UUID"))?;
         let mut active = ACTIVE_OPERATION_ID.lock().unwrap_or_else(|e| e.into_inner());
-        if active.is_some() { return Err(WtError::new("OPERATION_BUSY", "Another mutation batch is running")); }
+        if active.is_some() { return Err(WtError::new("OPERATION_BUSY", "Another worktree operation is running")); }
         let cancelled = Arc::new(AtomicBool::new(false));
         OPERATION_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), cancelled.clone());
         *active = Some(id.to_string());
@@ -2964,6 +2968,7 @@ mod runtime_identity_tests {
     fn batches_are_exclusive_and_cancel_requires_matching_id() {
         let id = Uuid::new_v4().to_string();
         let token = CancellationToken::identified(&id).unwrap();
+        assert!(matches!(CancellationToken::single(), Err(error) if error.code == "OPERATION_BUSY"));
         assert!(CancellationToken::identified(&Uuid::new_v4().to_string()).is_err());
         request_cancel_by_id(&Uuid::new_v4().to_string());
         assert!(!token.is_cancelled());

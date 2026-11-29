@@ -735,6 +735,7 @@ pub async fn create_worktree(
     }
 
     spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
         wt::create_worktree(
             &app,
             &repo,
@@ -767,6 +768,7 @@ pub async fn remove_worktree(
     app: tauri::AppHandle,
 ) -> Result<RemoveWorktreeResponse, WtError> {
     spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
         wt::remove_worktree(
             &app,
             &repo,
@@ -795,7 +797,10 @@ pub async fn pull_worktree(
     branch: String,
     app: tauri::AppHandle,
 ) -> Result<PullResult, WtError> {
-    spawn_blocking(move || wt::pull_worktree(&app, &repo, &branch))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::pull_worktree(&app, &repo, &branch)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -814,7 +819,10 @@ pub async fn sync_worktree(
     branch: String,
     app: tauri::AppHandle,
 ) -> Result<SyncResult, WtError> {
-    spawn_blocking(move || wt::sync_worktree(&app, &repo, &branch))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::sync_worktree(&app, &repo, &branch)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -926,7 +934,10 @@ pub async fn switch_service_worktree(
     worktree: String,
     app: tauri::AppHandle,
 ) -> Result<(), WtError> {
-    spawn_blocking(move || wt::switch_service_worktree(&app, &app_name, &worktree))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::switch_service_worktree(&app, &app_name, &worktree)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1149,6 +1160,7 @@ pub async fn clone_repository(
     app: tauri::AppHandle,
 ) -> Result<CloneResult, WtError> {
     spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
         wt::clone_repository(
             &app,
             &url,
@@ -1172,7 +1184,10 @@ pub async fn repair_repository(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<RepairResult, WtError> {
-    spawn_blocking(move || wt::repair_repository(&app, &repo_name))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::repair_repository(&app, &repo_name)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1189,7 +1204,10 @@ pub async fn unlock_repository(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<UnlockResult, WtError> {
-    spawn_blocking(move || wt::unlock_repository(&app, &repo_name))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::unlock_repository(&app, &repo_name)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),

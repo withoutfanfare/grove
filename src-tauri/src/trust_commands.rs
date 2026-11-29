@@ -85,6 +85,7 @@ pub async fn prune_repo_confirmed(
 ) -> Result<Value, WtError> {
     tauri::async_runtime::spawn_blocking(move || {
         wt::validate_repo_name(&repo_name)?;
+        let _guard = wt::CancellationToken::single()?;
         let mut plan = PLANS
             .lock()
             .map_err(|_| WtError::new("INTERNAL_ERROR", "Preview store unavailable"))?
