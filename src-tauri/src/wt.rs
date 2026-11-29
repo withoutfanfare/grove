@@ -2202,6 +2202,10 @@ pub fn get_config_for_repo(app: &tauri::AppHandle, repo: Option<&str>) -> WtResu
     args.push("--json");
     let output = execute_wt(app, &args)?;
 
+    parse_config(&output)
+}
+
+fn parse_config(output: &str) -> WtResult<crate::types::Config> {
     #[derive(Deserialize)]
     struct ConfigResponse {
         #[allow(dead_code)]
@@ -2215,7 +2219,7 @@ pub fn get_config_for_repo(app: &tauri::AppHandle, repo: Option<&str>) -> WtResu
         protected_branches: Vec<String>,
         config_dir: Option<String>,
         hooks_dir: Option<String>,
-        #[serde(alias = "repos_dir")]
+        repos_dir: Option<String>,
         herd_root: Option<String>,
         hooks_enabled: bool,
         database: Option<ConfigDatabase>,
@@ -2232,14 +2236,14 @@ pub fn get_config_for_repo(app: &tauri::AppHandle, repo: Option<&str>) -> WtResu
         user: Option<String>,
     }
 
-    let response: ConfigResponse = extract_json_object(&output)?;
+    let response: ConfigResponse = extract_json_object(output)?;
 
     Ok(crate::types::Config {
         default_base_branch: response.data.default_base_branch,
         protected_branches: response.data.protected_branches,
         config_dir: response.data.config_dir,
         hooks_dir: response.data.hooks_dir,
-        herd_root: response.data.herd_root,
+        herd_root: response.data.herd_root.or(response.data.repos_dir),
         hooks_enabled: response.data.hooks_enabled,
         database: response.data.database.map(|db| crate::types::ConfigDatabase {
             enabled: db.enabled,
@@ -2571,6 +2575,18 @@ mod tests {
         assert_eq!(error.code, "DATABASE_UNSAFE");
         assert!(error.message.contains('\n'));
         assert!(command_output_error(true, "{}", "warning").is_none());
+    }
+
+    #[test]
+    fn config_accepts_canonical_and_legacy_roots() {
+        for (fields, expected) in [
+            (r#""herd_root":"/new","repos_dir":"/old""#, "/new"),
+            (r#""repos_dir":"/old""#, "/old"),
+            (r#""herd_root":"/new""#, "/new"),
+        ] {
+            let json = format!(r#"{{"success":true,"data":{{"protected_branches":[],"hooks_enabled":true,{fields}}}}}"#);
+            assert_eq!(parse_config(&json).unwrap().herd_root.as_deref(), Some(expected));
+        }
     }
 
     #[test]
