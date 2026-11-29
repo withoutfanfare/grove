@@ -349,6 +349,7 @@ export interface RemoveWorktreeOptions {
  * Branch information from `wt branches <repo> --json`
  */
 export interface Branch {
+  upstream_gone?: boolean;
   /** Branch name (e.g., "feature/login") */
   name: string;
   /** Branch type: "local" or "remote" */

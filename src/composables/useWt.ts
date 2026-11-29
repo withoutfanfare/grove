@@ -389,6 +389,10 @@ export function useWt() {
    * Start watching a repository's worktrees for changes.
    * Emits `worktree_changed` events when changes are detected.
    */
+  async function setTrayBadge(count: number): Promise<void> {
+    await invoke('set_tray_badge', { count });
+  }
+
   async function startWatchingRepo(repoName: string, paths: string[]): Promise<void> {
     await invoke('start_watching', { repoName, paths });
   }
@@ -651,6 +655,7 @@ export function useWt() {
     dismissOperation,
     markInterruptedOperations,
     // File system watching
+    setTrayBadge,
     startWatchingRepo,
     stopWatchingRepo,
     isWatchingRepo,
