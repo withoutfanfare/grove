@@ -70,6 +70,19 @@ describe('BatchDeleteDialog', () => {
     expect(events![0][0]).toMatchObject({ deleteBranch: false, dropDb: true, skipBackup: false })
   })
 
+  it('checks newly selected targets with the chosen backup setting', async () => {
+    const wrapper = mountDialog([mk('a')])
+    await flushPromises()
+    await wrapper.findAll('input')[1].setValue(true)
+    await wrapper.findAll('input')[2].setValue(true)
+    await flushPromises()
+    await wrapper.setProps({ worktrees: [mk('b')] })
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('get_removal_preflight',
+      expect.objectContaining({ branch: 'b', dropDb: true, noBackup: true }))
+    expect(wrapper.get('[data-testid="batch-delete-confirm"]').attributes('data-disabled')).toBe('false')
+  })
+
   it('refuses the whole batch while any worktree is blocked or unknown, naming it', async () => {
     preflightReturns((branch) => (branch === 'b' ? 'unknown' : 'clear'))
     const wrapper = mountDialog([mk('a'), mk('b')])

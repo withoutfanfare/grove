@@ -297,9 +297,10 @@ export function useWt() {
     branch: string,
     deleteBranch: boolean,
     dropDb: boolean,
-    allowProtected?: boolean
+    allowProtected?: boolean,
+    noBackup = false
   ): Promise<RemovalPreflight> {
-    return await invoke<RemovalPreflight>('get_removal_preflight', { repoName, branch, deleteBranch, dropDb, allowProtected });
+    return await invoke<RemovalPreflight>('get_removal_preflight', { repoName, branch, deleteBranch, dropDb, allowProtected, noBackup });
   }
 
   /**

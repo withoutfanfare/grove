@@ -51,7 +51,7 @@ async function runPreflight() {
   const next: typeof verdicts.value = {}
   for (const w of props.worktrees) {
     try {
-      const result = await wtApi.getRemovalPreflight(props.repoName, target(w), deleteBranch.value, dropDatabase.value)
+      const result = await wtApi.getRemovalPreflight(props.repoName, target(w), deleteBranch.value, dropDatabase.value, undefined, dropDatabase.value && skipBackup.value)
       const failing = result?.checks.filter((c) => c.state !== 'clear').map((c) => c.message).join('; ')
       next[target(w)] = result
         ? { state: result.verdict, reason: failing || result.verdict }
@@ -65,7 +65,7 @@ async function runPreflight() {
   checking.value = false
 }
 
-watch([deleteBranch, dropDatabase], () => {
+watch([deleteBranch, dropDatabase, skipBackup, () => props.repoName, () => props.worktrees.map(target)], () => {
   if (props.isOpen) void runPreflight()
 })
 
@@ -89,7 +89,7 @@ function handleConfirm() {
   emit('confirm', {
     deleteBranch: deleteBranch.value,
     dropDb: dropDatabase.value,
-    skipBackup: skipBackup.value,
+    skipBackup: dropDatabase.value && skipBackup.value,
   })
 }
 </script>

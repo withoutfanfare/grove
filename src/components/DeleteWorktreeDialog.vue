@@ -92,7 +92,8 @@ async function runPreflight() {
       removalTarget.value,
       deleteBranch.value,
       dropDatabase.value,
-      isProtectedBranch.value && protectionOverridden.value ? true : undefined
+      isProtectedBranch.value && protectionOverridden.value ? true : undefined,
+      dropDatabase.value && skipBackup.value
     )
     if (run !== preflightRun) return
     preflight.value = result ?? null
@@ -112,7 +113,7 @@ async function runPreflight() {
   }
 }
 
-watch([deleteBranch, dropDatabase, protectionOverridden], () => {
+watch([deleteBranch, dropDatabase, skipBackup, protectionOverridden], () => {
   if (phase.value === 'confirm') void runPreflight()
 })
 
@@ -220,7 +221,7 @@ async function handleDelete() {
       branch: worktree.branch || worktree.path,
       deleteBranch: deleteBranch.value,
       dropDb: dropDatabase.value,
-      skipBackup: skipBackup.value,
+      skipBackup: dropDatabase.value && skipBackup.value,
       // The backend maps this confirmation to the narrow protected-branch option.
       force: isProtectedBranch.value && protectionOverridden.value,
     })
