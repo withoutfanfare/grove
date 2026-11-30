@@ -43,7 +43,11 @@ export function useWorktreeSelection() {
 
   /** Toggle a worktree; shift extends a range against the ordered (filtered) list. */
   function toggle(wt: Worktree, opts: { shift?: boolean }, ordered: Worktree[]): void {
-    if (!isSelectable(wt)) return
+    if (!isSelectable(wt)) {
+      // A row locked or protected after it was selected can still be dropped.
+      if (store.selectedPaths.has(wt.path)) store.toggleSelection(wt.path)
+      return
+    }
     if (opts.shift && store.lastSelectedPath) {
       const selectablePaths = ordered.filter(isSelectable).map((w) => w.path)
       store.selectRange(wt.path, selectablePaths)

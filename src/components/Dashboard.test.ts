@@ -195,7 +195,7 @@ describe('Dashboard batch selection', () => {
     expect(mockTauriInvoke.mock.calls.some(c => c[0] === 'pull_all_worktrees')).toBe(false)
     await wrapper.get('[title="Pull all worktrees"]').trigger('click')
     await flushPromises()
-    expect(mockTauriInvoke).toHaveBeenCalledWith('pull_all_worktrees', expect.objectContaining({ expectedTargets: ['topic'] }))
+    expect(mockTauriInvoke).toHaveBeenCalledWith('pull_all_worktrees', expect.objectContaining({ expectedTargets: [['topic', '/r/topic']] }))
     expect(wrapper.findComponent(OperationProgressPanel).props('isOpen')).toBe(false)
     wrapper.unmount()
   })

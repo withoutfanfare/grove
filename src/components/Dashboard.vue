@@ -590,12 +590,16 @@ function handlePullAll() {
 }
 
 function handleBatchPull() {
-  return runConfirmedPull(selection.selectedWorktrees(worktrees.value))
+  return runConfirmedPull(selection.selectedWorktrees(worktrees.value), false, true)
 }
 
-async function runConfirmedPull(targets: Worktree[], all = false) {
+async function runConfirmedPull(targets: Worktree[], all = false, fromSelection = false) {
   const repo = selectedRepoName.value
-  if (!repo || !targets.length || isBatchRunning.value) return
+  if (!repo || isBatchRunning.value) return
+  if (!targets.length) {
+    toast.info(loadingWorktrees.value ? 'Worktrees are still loading. Try again in a moment.' : 'There are no worktrees to pull.')
+    return
+  }
   const paths = new Map(targets.map(wt => [wt.branch || wt.path, wt.path]))
   const branches = [...paths.keys()]
   if (!await confirmPull(targets.map(wt => `${repo} · ${wt.branch || 'Detached HEAD'} · ${wt.path}`))) return
@@ -604,15 +608,15 @@ async function runConfirmedPull(targets: Worktree[], all = false) {
   closeAllPanels()
   activeBatchOp.value = 'pull_all'
   batchRepo.value = repo
-  progressTitle.value = all ? 'Pulling All Worktrees' : `Pulling ${branches.length} Worktrees`
+  progressTitle.value = all ? 'Pulling All Worktrees' : `Pulling ${branches.length} Worktree${branches.length === 1 ? '' : 's'}`
   const operationId = await beginBatch('pull_all', branches, paths)
   if (!operationId) return
   showProgressPanel.value = true
   pauseAutoRefresh()
   try {
     const result = all
-      ? await pullAllWorktrees(repo, operationId, branches)
-      : await pullSelectedWorktrees(repo, branches, operationId)
+      ? await pullAllWorktrees(repo, operationId, [...paths])
+      : await pullSelectedWorktrees(repo, branches, [...paths.values()], operationId)
     if (!result) {
       handleProgressPanelClose()
       toast.error(error.value?.message || 'Failed to pull worktrees')
@@ -621,8 +625,10 @@ async function runConfirmedPull(targets: Worktree[], all = false) {
       toast.error(failed?.message || 'Some worktrees were not pulled. Review the results.')
     } else if (all) {
       toast.success('Pull all completed successfully')
-    } else if (selectedRepoName.value === repo) {
-      selection.clear()
+    } else if (fromSelection) {
+      if (selectedRepoName.value === repo) selection.clear()
+    } else {
+      toast.success(`Pulled ${branches.length} worktree${branches.length === 1 ? '' : 's'}`)
     }
   } catch {
     handleProgressPanelClose()
@@ -731,7 +737,7 @@ async function handleRetryFailed() {
   if (!targets.length) return
 
   if (activeBatchOp.value === 'remove_all') {
-    handleProgressPanelClose()
+    // Keep the failure details until the retry is confirmed; starting the batch closes them.
     retryDeletePaths.value = targets.map(wt => wt.path)
     showBatchDeleteDialog.value = true
   } else {

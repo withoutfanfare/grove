@@ -54,6 +54,8 @@ const expectedFetchId = new Map<string, number>();
 // mutation landed, so a request that joins also flags one trailing silent
 // refresh (below) to pick up whatever the shared run's capture missed.
 const inFlightFetches = new Map<string, Promise<void>>();
+// Cache generation each in-flight fetch started in: a read from before a reset is never joined.
+const inFlightGenerations = new Map<string, number>();
 
 // Repos whose in-flight fetch was joined by a later request — each runs one
 // trailing silent refresh after the shared run settles.
@@ -143,7 +145,7 @@ export function useWorktrees() {
    */
   async function fetchWorktreesInternal(repoName: string, opts?: { silent?: boolean }): Promise<void> {
     const inFlight = inFlightFetches.get(repoName);
-    if (inFlight) {
+    if (inFlight && inFlightGenerations.get(repoName) === store.cacheGeneration) {
       // The running CLI capture may predate whatever prompted this request
       // (e.g. a mutation that just landed), so joining alone could leave the
       // UI stale. Flag one trailing silent refresh to run after it settles.
@@ -153,7 +155,9 @@ export function useWorktrees() {
       if (trailing) await trailing;
       return;
     }
-    const run = doFetchWorktrees(repoName, opts).finally(() => {
+    const run: Promise<void> = doFetchWorktrees(repoName, opts).finally(() => {
+      // A replacement started after a cache reset owns the entry now.
+      if (inFlightFetches.get(repoName) !== run) return;
       inFlightFetches.delete(repoName);
       if (rerunRequested.delete(repoName) && store.repositories.some(repo => repo.name === repoName)) {
         // Silent: the shared run has just painted a list; this correction
@@ -162,6 +166,7 @@ export function useWorktrees() {
       }
     });
     inFlightFetches.set(repoName, run);
+    inFlightGenerations.set(repoName, store.cacheGeneration);
     return run;
   }
 
@@ -177,7 +182,8 @@ export function useWorktrees() {
     if (!opts?.silent) {
       trackVisible(repoName, 1);
     }
-    store.clearError();
+    // The banner belongs to the selected repo; another repo's refresh must not hide it.
+    if (store.selectedRepoName === repoName) store.clearError();
 
     try {
       // get_worktree_status and list_worktrees run the identical CLI command,
@@ -250,8 +256,11 @@ export function useWorktrees() {
     }
 
     // Schedule a new debounced refresh
+    const generation = store.cacheGeneration;
     const timeout = setTimeout(async () => {
       pendingRefreshes.delete(repoName);
+      // A cache reset since scheduling may have removed the repo; do not refill it.
+      if (store.cacheGeneration !== generation) return;
       await fetchWorktreesInternal(repoName);
     }, REFRESH_DEBOUNCE_MS);
 
@@ -538,7 +547,10 @@ export function useWorktrees() {
     if (!locked) {
       const confirmed = await ask(`Unlock ${repo}/${branch}? It can then be deleted again.`, {
         title: 'Unlock worktree', okLabel: 'Unlock', cancelLabel: 'Cancel',
-      }).catch(() => false);
+      }).catch((error) => {
+        toast.error(`${branch}: Could not ask to unlock: ${wt.toWtError(error).message}`);
+        return false;
+      });
       if (!confirmed) return false;
     }
     try {
@@ -589,7 +601,7 @@ export function useWorktrees() {
    * Pull all worktrees in a repository
    * Returns the pull-all result on success, null on failure
    */
-  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: string[]): Promise<PullAllResult | null> {
+  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: [string, string][]): Promise<PullAllResult | null> {
     try {
       const result = await wt.pullAllWorktrees(repoName, operationId, expectedTargets);
       recordBatch('Pull all', repoName, result.worktrees.map((w) => ({ target: w.branch, ok: w.success, message: w.message })));
@@ -613,9 +625,9 @@ export function useWorktrees() {
    * Pull selected worktrees in a repository (for retry functionality)
    * Returns the pull-all result on success, null on failure
    */
-  async function pullSelectedWorktrees(repoName: string, branches: string[], operationId?: string): Promise<PullAllResult | null> {
+  async function pullSelectedWorktrees(repoName: string, branches: string[], paths: string[], operationId?: string): Promise<PullAllResult | null> {
     try {
-      const result = await wt.pullSelectedWorktrees(repoName, branches, operationId);
+      const result = await wt.pullSelectedWorktrees(repoName, branches, paths, operationId);
       recordBatch('Pull selected', repoName, result.worktrees.map((w) => ({ target: w.branch, ok: w.success, message: w.message })), branches);
       // Refresh the worktree list after pulling (debounced to prevent flicker)
       fetchWorktreesDebounced(repoName);

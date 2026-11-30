@@ -70,6 +70,15 @@ describe('useWorktreeSelection', () => {
     expect(sel.selectionCount.value).toBe(0)
   })
 
+  it('lets a selected row that became locked be deselected', () => {
+    const sel = useWorktreeSelection()
+    sel.toggle(list[0], {}, list)
+    const locked = { ...list[0], locked: true }
+    expect(sel.isSelectable(locked)).toBe(false)
+    sel.toggle(locked, {}, list)
+    expect(sel.selectionCount.value).toBe(0)
+  })
+
   it('range select only includes selectable items', () => {
     const sel = useWorktreeSelection()
     sel.toggle(list[0], {}, list)            // anchor on /r/a

@@ -713,6 +713,17 @@ pub(crate) fn removal_target_arg(target: &str) -> WtResult<String> {
 /// Similar to repo name validation but also allows forward slashes for
 /// feature branches like `feature/my-feature`.
 fn validate_branch_name(name: &str) -> WtResult<()> {
+    validate_start_point(name)?;
+    if name.ends_with('.') || name.split('/').any(|segment|
+        segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") || matches!(segment, "HEAD" | "refs")) {
+        return Err(WtError::new("INVALID_INPUT", "Branch name is not a valid Grove branch"));
+    }
+    Ok(())
+}
+
+/// A base for a new branch: any safe ref, so `HEAD`, `origin/HEAD` and
+/// `refs/tags/v1.0` stay allowed (the CLI validates the ref itself).
+fn validate_start_point(name: &str) -> WtResult<()> {
     if name.is_empty() {
         return Err(WtError::new("INVALID_INPUT", "Branch name cannot be empty"));
     }
@@ -736,9 +747,8 @@ fn validate_branch_name(name: &str) -> WtResult<()> {
         ));
     }
 
-    if name.contains("..") || name.ends_with('.') || name.split('/').any(|segment|
-        segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") || matches!(segment, "HEAD" | "refs")) {
-        return Err(WtError::new("INVALID_INPUT", "Branch name is not a valid Grove branch"));
+    if name.contains("..") {
+        return Err(WtError::new("INVALID_INPUT", "Branch name cannot contain '..'"));
     }
 
     Ok(())
@@ -783,7 +793,7 @@ pub fn create_worktree(
     validate_branch_name(branch)?;
 
     if let Some(b) = base {
-        validate_branch_name(b)?;
+        validate_start_point(b)?;
     }
     if let Some(t) = template {
         validate_repo_name(t)?; // Template names use same validation as repos
@@ -882,6 +892,15 @@ fn resolve_pull_branch<'a>(worktrees: &'a [Worktree], target: &str) -> WtResult<
     }
     validate_branch_name(&worktree.branch)?;
     Ok(&worktree.branch)
+}
+
+/// A confirmed pull target is a label and the folder the user saw it in;
+/// pulling a branch that has since moved would update an unconfirmed checkout.
+fn confirmed_pull_branch<'a>(worktrees: &'a [Worktree], label: &str, path: &str) -> WtResult<&'a str> {
+    let worktree = worktrees.iter()
+        .find(|wt| wt.path == path && pull_target_label(wt) == label)
+        .ok_or_else(|| WtError::new("TARGETS_CHANGED", format!("{} is no longer checked out at {}. Refresh and confirm the pull again.", label, path)))?;
+    resolve_pull_branch(std::slice::from_ref(worktree), label)
 }
 
 pub fn pull_worktree(
@@ -1138,8 +1157,12 @@ fn emit_progress(
 /// Returns aggregated results matching `PullAllResult` structure.
 pub fn pull_selected_with_progress_identified(repo_name: &str,
     branches: Vec<String>,
+    paths: Vec<String>,
     app: &tauri::AppHandle, operation_id: &str) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
+    if paths.len() != branches.len() {
+        return Err(WtError::new("INVALID_INPUT", "Each pull target needs its worktree path"));
+    }
 
     // Resolve each target independently so one unavailable worktree does not
     // prevent the rest of the batch from producing terminal results.
@@ -1162,6 +1185,8 @@ pub fn pull_selected_with_progress_identified(repo_name: &str,
             },
         });
     }
+
+    let worktrees = get_worktrees(app, repo_name)?;
 
     // Emit initial "pending" status for all selected branches
     for (i, branch) in branches.iter().enumerate() {
@@ -1204,7 +1229,9 @@ pub fn pull_selected_with_progress_identified(repo_name: &str,
         emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
 
         // Execute individual pull
-        let result = pull_worktree(app, repo_name, branch).and_then(require_successful_pull);
+        let result = confirmed_pull_branch(&worktrees, branch, &paths[i])
+            .and_then(|resolved| pull_worktree(app, repo_name, resolved))
+            .and_then(require_successful_pull);
 
         match result {
             Ok(pull_result) => {
@@ -1397,7 +1424,7 @@ pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
 /// for each one. Supports cancellation via per-operation cancellation tokens.
 /// Persists operation state to disk for resume capability.
 /// Returns aggregated results matching `PullAllResult` structure.
-fn confirm_pull_targets(actual: &[String], expected: Option<&[String]>) -> WtResult<()> {
+fn confirm_pull_targets(actual: &[(String, String)], expected: Option<&[(String, String)]>) -> WtResult<()> {
     if let Some(expected) = expected {
         let mut actual: Vec<_> = actual.iter().collect();
         let mut expected: Vec<_> = expected.iter().collect();
@@ -1410,7 +1437,7 @@ fn confirm_pull_targets(actual: &[String], expected: Option<&[String]>) -> WtRes
     Ok(())
 }
 
-pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle, operation_id: &str, expected: Option<&[String]>) -> WtResult<PullAllResult> {
+pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle, operation_id: &str, expected: Option<&[(String, String)]>) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
 
     // Create a cancellation token for this specific operation
@@ -1419,7 +1446,8 @@ pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle
     // Get list of worktrees to know total count
     let worktrees = get_worktrees(app, repo_name)?;
     let branch_names: Vec<String> = worktrees.iter().map(pull_target_label).collect();
-    confirm_pull_targets(&branch_names, expected)?;
+    let identities: Vec<(String, String)> = worktrees.iter().map(|wt| (pull_target_label(wt), wt.path.clone())).collect();
+    confirm_pull_targets(&identities, expected)?;
     let total = worktrees.len() as u32;
 
     if total == 0 {
@@ -2115,6 +2143,18 @@ fn health_label<'a>(branch: &'a str, path: Option<&'a str>) -> &'a str {
     if branch.is_empty() || branch == "(detached)" { path.unwrap_or("(detached)") } else { branch }
 }
 
+/// One line of literal Markdown text: a path like `/tmp/_x_` or `<draft>` must not render as markup.
+fn markdown_text(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' => { out.push('\\'); out.push(c) }
+            _ => out.push(c),
+        }
+        out
+    })
+}
+
 fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
     // Get current timestamp
     let now = chrono::Local::now();
@@ -2176,7 +2216,7 @@ fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
         };
         report.push_str(&format!(
             "| {} | {} | {} | {} |\n",
-            health_label(&wt.branch, wt.path.as_deref()).replace('|', "\\|").replace(['\r', '\n'], " "), wt.grade,
+            markdown_text(health_label(&wt.branch, wt.path.as_deref())), wt.grade,
             if wt.grade == crate::types::HealthGrade::Unknown { "Unknown".into() } else { wt.score.to_string() },
             issues_str
         ));
@@ -2193,7 +2233,7 @@ fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
             };
             report.push_str(&format!(
                 "- {} **{}**: {} ({})\n",
-                severity_icon, issue.severity, issue.message, health_label(&issue.worktree, issue.path.as_deref()).replace(['\r', '\n'], " ")
+                severity_icon, issue.severity, issue.message, markdown_text(health_label(&issue.worktree, issue.path.as_deref()))
             ));
         }
     }
@@ -2279,6 +2319,12 @@ mod tests {
             assert!(validate_branch_name(name).is_err(), "accepted {name}");
         }
         assert!(validate_branch_name("release/v1.2").is_ok());
+        for base in ["HEAD", "origin/HEAD", "refs/tags/v1.0", "main"] {
+            assert!(validate_start_point(base).is_ok(), "rejected base {base}");
+        }
+        for base in ["-x", "a..b", "a b"] {
+            assert!(validate_start_point(base).is_err(), "accepted base {base}");
+        }
     }
 
     #[test]
@@ -2305,9 +2351,11 @@ mod tests {
 
     #[test]
     fn pull_confirmation_rejects_changed_targets() {
-        let confirmed = vec!["one".into(), "two".into()];
-        assert!(confirm_pull_targets(&["one".into(), "other".into()], Some(&confirmed)).is_err());
-        assert!(confirm_pull_targets(&["two".into(), "one".into()], Some(&confirmed)).is_ok());
+        let pair = |label: &str, path: &str| (label.to_string(), path.to_string());
+        let confirmed = vec![pair("one", "/r/one"), pair("two", "/r/two")];
+        assert!(confirm_pull_targets(&[pair("one", "/r/one"), pair("other", "/r/two")], Some(&confirmed)).is_err());
+        assert!(confirm_pull_targets(&[pair("two", "/r/two"), pair("one", "/r/one")], Some(&confirmed)).is_ok());
+        assert!(confirm_pull_targets(&[pair("two", "/r/moved"), pair("one", "/r/one")], Some(&confirmed)).is_err());
         assert!(confirm_pull_targets(&[], Some(&confirmed)).is_err());
     }
 
@@ -2333,6 +2381,8 @@ mod tests {
         assert!(resolve_pull_branch(&trees, "").is_err());
         assert_eq!(resolve_pull_branch(&trees, "main").unwrap(), "main");
         assert_eq!(resolve_pull_branch(&trees, "/tmp/main").unwrap(), "main");
+        assert_eq!(confirmed_pull_branch(&trees, "main", "/tmp/main").unwrap(), "main");
+        assert_eq!(confirmed_pull_branch(&trees, "main", "/tmp/elsewhere").unwrap_err().code, "TARGETS_CHANGED");
     }
 
 
@@ -2441,6 +2491,7 @@ mod tests {
         assert!(report.contains("/fixture/one"));
         assert!(!report.contains("| ? | 0 |"));
         assert!(report.contains("(/fixture/one # split)"));
+        assert_eq!(markdown_text("/tmp/_parked_/<draft>|x"), "/tmp/\\_parked\\_/\\<draft\\>\\|x");
         let json = serde_json::to_value(&health).unwrap();
         assert_eq!(json["worktrees"][0]["path"], "/fixture/one");
         assert_eq!(json["issues"][0]["path"], "/fixture/one\n# split");

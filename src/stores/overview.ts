@@ -176,7 +176,7 @@ export const useOverviewStore = defineStore('overview', () => {
   const behindAttention = computed(() => collectWorktrees((wt) => (wt.behind ?? 0) > 0));
 
   // Merged (Git ancestry) worktrees are review candidates for removal, never a safety verdict.
-  const cleanupAttention = computed(() => collectWorktrees((wt) => wt.merged === true));
+  const cleanupAttention = computed(() => collectWorktrees((wt) => wt.merged === true && !wt.locked));
 
   // Far behind base but not merged: work to sync, not to remove.
   const staleAttention = computed(() => collectWorktrees((wt) => wt.stale === true && wt.merged !== true));

@@ -5,6 +5,8 @@ import { useWorktreeStore } from '@/stores'
 import { mockTauriInvoke, resetTauriMocks } from '@/test/setup'
 import { useOverviewStore } from '@/stores/overview'
 import { flushPromises } from '@vue/test-utils'
+import { ask } from '@tauri-apps/plugin-dialog'
+import { useToast } from './useToast'
 
 const TRAY_REFRESH_DEBOUNCE_MS = 500
 
@@ -426,5 +428,38 @@ describe('useWorktrees', () => {
       )
       expect(trayCalls).toHaveLength(1)
     })
+  })
+})
+
+describe('review fixes (30 Nov 2026)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    resetTauriMocks()
+  })
+
+  it('reports a failed unlock prompt instead of doing nothing', async () => {
+    vi.mocked(ask).mockRejectedValueOnce(new Error('dialog unavailable'))
+    const { toasts } = useToast()
+    toasts.value = []
+    const { setWorktreeLock } = useWorktrees()
+    expect(await setWorktreeLock('demo', 'topic', false)).toBe(false)
+    expect(toasts.value.some(t => t.variant === 'error' && t.message.includes('dialog unavailable'))).toBe(true)
+    expect(mockTauriInvoke.mock.calls.some(([command]) => command === 'set_worktree_lock')).toBe(false)
+  })
+
+  it('drops a queued refresh when the cache is reset before it fires', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useWorktreeStore()
+      store.setRepositories([{ name: 'gone', worktrees: 1 }])
+      mockTauriInvoke.mockResolvedValue([])
+      useWorktrees().fetchWorktreesDebounced('gone')
+      store.reset()
+      await vi.runAllTimersAsync()
+      expect(mockTauriInvoke.mock.calls.some(([command]) => command === 'get_worktree_status')).toBe(false)
+      expect(store.isRepoLoaded('gone')).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

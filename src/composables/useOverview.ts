@@ -132,8 +132,11 @@ export function useOverview() {
     overviewStore.pruneSnapshots(repoNames);
     const run = (async () => {
       overviewStore.setRefreshing(true);
+      const cache = worktreeStore.cacheGeneration;
       try {
         await refreshCheap(repoNames);
+        // A reset during the listing makes repoNames stale: do not check them.
+        if (cache !== worktreeStore.cacheGeneration) return;
         await refreshExpensive(repoNames, opts?.force ?? false);
       } finally {
         overviewStore.setRefreshing(false);

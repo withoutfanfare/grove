@@ -309,15 +309,16 @@ export function useWt() {
   /**
    * Pull all worktrees in a repository
    */
-  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: string[]): Promise<PullAllResult> {
+  /** expectedTargets: the confirmed [label, path] of each worktree; the pull is refused if any changed. */
+  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: [string, string][]): Promise<PullAllResult> {
     return await invoke<PullAllResult>('pull_all_worktrees', { repoName, operationId, expectedTargets });
   }
 
   /**
    * Pull selected worktrees in a repository (for retry functionality)
    */
-  async function pullSelectedWorktrees(repoName: string, branches: string[], operationId?: string): Promise<PullAllResult> {
-    return await invoke<PullAllResult>('pull_selected_worktrees', { repoName, branches, operationId });
+  async function pullSelectedWorktrees(repoName: string, branches: string[], paths: string[], operationId?: string): Promise<PullAllResult> {
+    return await invoke<PullAllResult>('pull_selected_worktrees', { repoName, branches, paths, operationId });
   }
 
   /**

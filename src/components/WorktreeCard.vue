@@ -45,11 +45,13 @@ const selection = useWorktreeSelection()
 const isSelected = computed(() => selection.isSelected(props.worktree.path))
 const selectionActive = computed(() => selection.hasSelection.value)
 const isSelectable = computed(() => !unselectableReason.value)
+// A selected row that became unselectable must still be deselectable.
+const canToggleSelection = computed(() => isSelectable.value || isSelected.value)
 const unselectableReason = computed(() => selection.unselectableReason(props.worktree, props.repoName))
 
 function handleCheckboxClick(e: MouseEvent) {
   e.stopPropagation()
-  if (!isSelectable.value) return
+  if (!canToggleSelection.value) return
   emit('toggle-select', { path: props.worktree.path, shift: e.shiftKey })
 }
 
@@ -350,8 +352,8 @@ async function handleOpenAll() {
         data-testid="wt-select"
         :aria-label="`${isSelected ? 'Deselect' : 'Select'} ${branchName}`"
         :aria-checked="isSelected"
-        :disabled="!isSelectable"
-        :title="unselectableReason || (isSelected ? 'Deselect' : 'Select')"
+        :disabled="!canToggleSelection"
+        :title="isSelected ? 'Deselect' : (unselectableReason || 'Select')"
         class="wt-select-checkbox flex-shrink-0"
         :class="{
           'wt-select-checkbox--visible': selectionActive,

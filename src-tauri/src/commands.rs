@@ -1032,7 +1032,7 @@ pub async fn prune_repo(
 #[command(rename_all = "camelCase")]
 pub async fn pull_all_worktrees(
     repo_name: String,
-    expected_targets: Option<Vec<String>>,
+    expected_targets: Option<Vec<(String, String)>>,
     operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<PullAllResult, WtError> {
@@ -1054,10 +1054,11 @@ pub async fn pull_all_worktrees(
 pub async fn pull_selected_worktrees(
     repo_name: String,
     branches: Vec<String>,
+    paths: Vec<String>,
     operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<PullAllResult, WtError> {
-    spawn_blocking(move || wt::pull_selected_with_progress_identified(&repo_name, branches, &app, &operation_id))
+    spawn_blocking(move || wt::pull_selected_with_progress_identified(&repo_name, branches, paths, &app, &operation_id))
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1349,11 +1350,14 @@ pub fn derive_repo_name(url: String) -> Option<String> {
     wt::derive_repo_name_from_url(&url)
 }
 
-fn gh_executable(dirs: impl Iterator<Item = PathBuf>) -> Result<PathBuf, WtError> {
-    use std::os::unix::fs::PermissionsExt;
-    dirs.filter(|dir| dir.is_absolute()).map(|dir| dir.join("gh"))
-        .find(|path| path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        .ok_or_else(|| WtError::new("GH_NOT_FOUND", "GitHub CLI (gh) was not found on PATH or in the Homebrew bin directories"))
+/// Run `gh` by name so the OS search skips a candidate it cannot launch
+/// (no permission, broken shim) and tries the next directory.
+fn gh_command(dirs: impl Iterator<Item = PathBuf>) -> Result<Command, WtError> {
+    let path = std::env::join_paths(dirs.filter(|dir| dir.is_absolute()))
+        .map_err(|e| WtError::new("GH_NOT_FOUND", format!("Invalid PATH for the GitHub CLI: {}", e)))?;
+    let mut cmd = Command::new("gh");
+    cmd.env("PATH", path);
+    Ok(cmd)
 }
 
 /// Fetch PR branch name and title from GitHub using the `gh` CLI
@@ -1384,7 +1388,7 @@ pub async fn fetch_pr_branch(
     let output = spawn_blocking(move || {
         let env_path = std::env::var_os("PATH").unwrap_or_default();
         let dirs = std::env::split_paths(&env_path).chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
-        let mut cmd = Command::new(gh_executable(dirs)?);
+        let mut cmd = gh_command(dirs)?;
         cmd.args(["pr", "view", &pr_number.to_string(), "--json", "headRefName,title"]).current_dir(repo_path);
         crate::process_runner::run(cmd, std::time::Duration::from_secs(30), 1024 * 1024)
     }).await.map_err(|e| WtError::spawn_error(e.to_string()))??;
@@ -2210,14 +2214,17 @@ mod tests {
     }
 
     #[test]
-    fn pr_lookup_finds_an_executable_in_gui_search_paths() {
+    #[cfg(unix)]
+    fn pr_lookup_skips_a_gh_it_cannot_run() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("gh");
-        std::fs::write(&file, "").unwrap();
-        assert!(gh_executable([dir.path().into()].into_iter()).is_err());
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(gh_executable([dir.path().into()].into_iter()).unwrap(), file);
+        let (broken, working) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(broken.path().join("gh"), "#!/nonexistent/interpreter\n").unwrap();
+        std::fs::set_permissions(broken.path().join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(working.path().join("gh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(working.path().join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = [broken.path().into(), "relative".into(), working.path().into()];
+        let output = gh_command(dirs.into_iter()).unwrap().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 
     #[test]

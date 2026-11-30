@@ -39,6 +39,8 @@ const active = ref(new Set<string>())
 const checked = computed(() => verdicts.value.size)
 const checking = ref(false)
 let run = 0
+// Workers of the last started run; superseded workers stop after their in-flight check.
+let settled: Promise<unknown> | null = null
 
 async function runPreflight() {
   const current = ++run
@@ -46,6 +48,11 @@ async function runPreflight() {
   active.value = new Set()
   checking.value = props.isOpen && count.value > 0
   if (!checking.value) return
+  // Wait for superseded scans so option toggles never pile up removal-check processes.
+  if (settled) {
+    await settled
+    if (current !== run) return
+  }
 
   const queue = props.worktrees.values()
   const repo = props.repoName
@@ -58,9 +65,10 @@ async function runPreflight() {
       try {
         const result = await wtApi.getRemovalPreflight(repo, target(w), ...options)
         if (result) {
-          state = result.verdict
+          // Read the checks before trusting the verdict: a malformed reply must stay 'unknown'.
           reason = result.checks.filter(c => c.state !== 'clear')
-            .map(c => [c.label, c.message].filter(Boolean).join(' — ')).join('\n') || state
+            .map(c => [c.label, c.message].filter(Boolean).join(' — ')).join('\n') || result.verdict
+          state = result.verdict
         }
       } catch (e) {
         const error = wtApi.toWtError(e)
@@ -71,7 +79,10 @@ async function runPreflight() {
       verdicts.value.set(w.path, { state, reason })
     }
   }
-  await Promise.all(Array.from({ length: Math.min(3, count.value) }, checkNext))
+  const workers = Promise.all(Array.from({ length: Math.min(3, count.value) }, checkNext))
+  settled = workers
+  await workers
+  if (settled === workers) settled = null
   if (current === run) checking.value = false
 }
 

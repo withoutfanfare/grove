@@ -350,7 +350,13 @@ pub fn refresh_tray_menu(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()
 fn rebuild_tray_menu(app: &AppHandle) {
     // One rebuild at a time, so a slow older listing cannot publish over a newer menu.
     static REBUILD: Mutex<()> = Mutex::new(());
+    // A caller already waiting will read after this request was made, so it covers it.
+    static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let _turn = REBUILD.lock().unwrap_or_else(|e| e.into_inner());
+    WAITING.store(false, std::sync::atomic::Ordering::SeqCst);
     let tray_id = match TRAY_ID.lock() {
         Ok(guard) => guard.clone(),
         Err(e) => e.into_inner().clone(),
