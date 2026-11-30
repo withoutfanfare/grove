@@ -21,6 +21,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   confirm: [targets: string[], options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored: boolean }]
+  deselect: [paths: string[]]
 }>()
 
 const keepIgnored = ref(false)
@@ -35,8 +36,10 @@ const wtApi = useWt()
 const target = (w: Worktree) => w.branch || w.path
 const verdicts = ref(new Map<string, { state: CheckState; reason: string }>())
 const ready = computed(() => props.worktrees.filter(w => verdicts.value.get(w.path)?.state === 'clear'))
+const skipped = computed(() => props.worktrees.filter(w => verdicts.value.has(w.path) && verdicts.value.get(w.path)?.state !== 'clear'))
 const active = ref(new Set<string>())
-const checked = computed(() => verdicts.value.size)
+// Count only rows still listed: a deselected row's verdict stays in the map.
+const checked = computed(() => props.worktrees.filter(w => verdicts.value.has(w.path)).length)
 const checking = ref(false)
 let run = 0
 // Workers of the last started run; superseded workers stop after their in-flight check.
@@ -95,10 +98,13 @@ watch(() => props.isOpen, open => {
   }
 })
 
-// A background refresh replaces the row objects even when the selection is identical.
 watch([() => props.isOpen, () => props.repoName,
-  () => JSON.stringify(props.worktrees.map(w => [w.path, w.branch]).sort()),
   deleteBranch, dropDatabase, skipBackup, keepIgnored], runPreflight, { immediate: true })
+// A background refresh replaces the row objects even when the selection is identical,
+// and deselecting rows keeps the other verdicts; only a new or changed row needs a fresh check.
+watch(() => props.worktrees.map(w => JSON.stringify([w.path, w.branch])).sort(), (now, before) => {
+  if (props.isOpen && now.some(row => !before.includes(row))) runPreflight()
+})
 onScopeDispose(() => { run++ })
 
 function handleConfirm() {
@@ -145,20 +151,28 @@ function handleConfirm() {
         </p>
         <ul class="max-h-48 overflow-y-auto text-xs space-y-1" data-testid="batch-targets">
           <li v-for="wt in worktrees" :key="wt.path" class="break-words">
-            <details v-if="verdicts.has(wt.path) && verdicts.get(wt.path)?.state !== 'clear'">
-              <summary class="cursor-pointer text-warning">{{ target(wt) }} · {{ verdicts.get(wt.path)?.state === 'unknown' ? 'Could not check' : 'Blocked' }}</summary>
-              <p class="text-text-muted">{{ wt.path }}</p>
-              <p class="text-text-secondary whitespace-pre-wrap">{{ verdicts.get(wt.path)?.reason }}</p>
-            </details>
+            <div v-if="skipped.includes(wt)" class="flex items-start gap-2">
+              <details class="flex-1 min-w-0">
+                <summary class="cursor-pointer text-warning">{{ target(wt) }} · {{ verdicts.get(wt.path)?.state === 'unknown' ? 'Could not check' : 'Blocked' }}</summary>
+                <p class="text-text-muted">{{ wt.path }}</p>
+                <p class="text-text-secondary whitespace-pre-wrap">{{ verdicts.get(wt.path)?.reason }}</p>
+              </details>
+              <SButton variant="ghost" size="sm" :aria-label="`Deselect ${target(wt)}`" @click="emit('deselect', [wt.path])">Deselect</SButton>
+            </div>
             <span v-else class="text-text-secondary" :title="wt.path">
               {{ target(wt) }} · {{ verdicts.has(wt.path) ? 'Ready' : active.has(wt.path) ? 'Checking…' : 'Pending' }}
             </span>
           </li>
         </ul>
-        <p v-if="checked > ready.length" class="text-xs text-text-muted">
-          Expand a row to see why Grove skipped it.
+        <p v-if="skipped.length" class="text-xs text-text-muted">
+          Expand a row to see why Grove skipped it, or deselect it.
         </p>
-        <SButton v-if="!checking && checked > ready.length" variant="ghost" @click="runPreflight">Check again</SButton>
+        <div v-if="skipped.length" class="flex gap-2">
+          <SButton v-if="!checking" variant="ghost" @click="runPreflight">Check again</SButton>
+          <SButton variant="ghost" data-testid="batch-deselect-skipped" @click="emit('deselect', skipped.map(w => w.path))">
+            Deselect {{ skipped.length }} skipped
+          </SButton>
+        </div>
       </div>
 
       <!-- Dirty warning -->

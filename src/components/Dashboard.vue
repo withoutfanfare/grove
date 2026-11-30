@@ -646,6 +646,13 @@ function openBatchDeleteDialog() {
   showBatchDeleteDialog.value = true
 }
 
+function handleBatchDeselect(paths: string[]) {
+  const drop = new Set(paths)
+  if (retryDeletePaths.value) retryDeletePaths.value = retryDeletePaths.value.filter(p => !drop.has(p))
+  store.setSelection([...store.selectedPaths].filter(p => !drop.has(p)))
+  if (!batchDeleteWorktrees.value.length) showBatchDeleteDialog.value = false
+}
+
 async function handleBatchDeleteConfirm(confirmed: string[], options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored: boolean }) {
   if (isBatchRunning.value) return
   showBatchDeleteDialog.value = false
@@ -1414,6 +1421,7 @@ async function handleTitlebarDrag(e: MouseEvent) {
       :repo-name="selectedRepoName || ''"
       @close="showBatchDeleteDialog = false"
       @confirm="handleBatchDeleteConfirm"
+      @deselect="handleBatchDeselect"
     />
 
     <SettingsPanel :is-open="showSettingsPanel" @close="showSettingsPanel = false" />

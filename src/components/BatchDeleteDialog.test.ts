@@ -106,6 +106,22 @@ describe('BatchDeleteDialog', () => {
     expect(wrapper.emitted('confirm')?.[0][0]).toEqual(['a', '/r/detached'])
   })
 
+  it('deselects skipped rows and keeps the other verdicts without rechecking', async () => {
+    preflightReturns(branch => branch.startsWith('blocked') ? 'blocked' : 'clear')
+    const rows = [mk('a'), mk('blocked1'), mk('blocked2')]
+    const wrapper = mountDialog(rows)
+    await flushPromises()
+    await wrapper.get('[aria-label="Deselect blocked1"]').trigger('click')
+    expect(wrapper.emitted('deselect')?.[0][0]).toEqual(['/r/blocked1'])
+    await wrapper.get('[data-testid="batch-deselect-skipped"]').trigger('click')
+    expect(wrapper.emitted('deselect')?.at(-1)?.[0]).toEqual(['/r/blocked1', '/r/blocked2'])
+    const calls = mockTauriInvoke.mock.calls.length
+    await wrapper.setProps({ worktrees: [rows[0], rows[2]] })
+    await flushPromises()
+    expect(mockTauriInvoke.mock.calls.length).toBe(calls)
+    expect(wrapper.text()).toContain('Checked 2 of 2 · 1 ready')
+  })
+
   it('keeps Delete disabled when every result is blocked or unavailable', async () => {
     preflightReturns(() => 'blocked')
     const wrapper = mountDialog([mk('a')])
