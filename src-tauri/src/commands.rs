@@ -763,6 +763,7 @@ pub async fn remove_worktree(
     delete_branch: bool,
     drop_db: bool,
     skip_backup: bool,
+    keep_ignored: Option<bool>,
     force: bool,
     app: tauri::AppHandle,
 ) -> Result<RemoveWorktreeResponse, WtError> {
@@ -775,6 +776,7 @@ pub async fn remove_worktree(
             delete_branch,
             drop_db,
             skip_backup,
+            keep_ignored.unwrap_or(false),
             force,
         )
     })
@@ -1075,11 +1077,12 @@ pub async fn remove_selected_worktrees(
     delete_branch: bool,
     drop_db: bool,
     skip_backup: bool,
+    keep_ignored: Option<bool>,
     operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<RemoveSelectedResult, WtError> {
     spawn_blocking(move || {
-        wt::remove_selected_with_progress_identified(&app, &repo_name, branches, delete_branch, drop_db, skip_backup, &operation_id)
+        wt::remove_selected_with_progress_identified(&app, &repo_name, branches, delete_branch, drop_db, skip_backup, keep_ignored.unwrap_or(false), &operation_id)
     })
     .await
     .map_err(|e| WtError {

@@ -35,6 +35,7 @@ const { toast } = useToast()
 const repoConfigStore = useRepoConfigStore()
 const worktreeStore = useWorktreeStore()
 
+const keepIgnored = ref(false)
 const deleteBranch = ref(false)
 const dropDatabase = ref(false)
 const skipBackup = ref(false)
@@ -89,7 +90,8 @@ async function runPreflight() {
       deleteBranch.value,
       dropDatabase.value,
       isProtectedBranch.value && protectionOverridden.value ? true : undefined,
-      dropDatabase.value && skipBackup.value
+      dropDatabase.value && skipBackup.value,
+      keepIgnored.value
     )
     if (run !== preflightRun) return
     preflight.value = result ?? null
@@ -109,7 +111,7 @@ async function runPreflight() {
   }
 }
 
-watch([deleteBranch, dropDatabase, skipBackup, protectionOverridden], () => {
+watch([deleteBranch, dropDatabase, skipBackup, keepIgnored, protectionOverridden], () => {
   if (phase.value === 'confirm') void runPreflight()
 })
 
@@ -165,6 +167,7 @@ watch(() => props.isOpen, async (open) => {
   preflightRun++
   if (open) {
     // Keep the branch unless the user asks: deleting it is a separate, unrecoverable choice.
+    keepIgnored.value = false
     deleteBranch.value = false
     dropDatabase.value = false
     preflight.value = null
@@ -215,6 +218,7 @@ async function handleDelete() {
       repo: repoName,
       // A detached worktree has no branch, so it is removed by its path.
       branch: worktree.branch || worktree.path,
+      keepIgnored: keepIgnored.value,
       deleteBranch: deleteBranch.value,
       dropDb: dropDatabase.value,
       skipBackup: dropDatabase.value && skipBackup.value,
@@ -311,7 +315,7 @@ function handleClose() {
         <p class="text-xs text-text-muted">Folder: <code class="font-mono text-text-secondary break-all">{{ worktree?.path }}</code></p>
         <p v-if="worktree?.branch" class="text-xs text-text-muted">
           Branch <code class="font-mono text-text-secondary">{{ worktree.branch }}</code>:
-          <span v-if="deleteBranch" class="text-danger">will also be deleted (Git refuses if it holds unmerged work)</span>
+          <span v-if="deleteBranch" class="text-danger">will also be requested for deletion</span>
           <span v-else>kept in the repository</span>
         </p>
         <p v-else class="text-xs text-text-muted">Detached HEAD at {{ worktree?.sha }}: no branch is affected.</p>
@@ -385,7 +389,7 @@ function handleClose() {
         <SCheckbox
           v-model="deleteBranch"
           label="Also delete the branch"
-          description="Off by default. The branch is removed from the repository; Git refuses if it is not merged"
+          description="Also request deletion of this local branch"
           :disabled="isSubmitting"
         />
 
@@ -414,6 +418,11 @@ function handleClose() {
             />
           </div>
         </Transition>
+        <SCheckbox
+          v-model="keepIgnored"
+          label="Keep ignored files in a recovery archive"
+          description="Allow removal when only ignored files remain. Grove compresses them in ~/.grove/recovery/ignored before deleting."
+        />
       </div>
 
       <!-- Read-only safety checks (re-run by the CLI when you press Delete) -->
@@ -491,7 +500,7 @@ function handleClose() {
       </div>
       <div>
         <p class="text-text-primary font-medium">Deleting worktree...</p>
-        <p class="text-text-muted text-sm mt-1">Running hooks and removing worktree files</p>
+        <p class="text-text-muted text-sm mt-1">{{ keepIgnored ? 'Checking the worktree, saving ignored files and running removal hooks' : 'Running hooks and removing worktree files' }}</p>
         <p v-if="elapsedDisplay" class="text-text-muted text-xs mt-2 tabular-nums">{{ elapsedDisplay }} elapsed</p>
       </div>
       <!-- Animated progress steps -->
@@ -539,6 +548,8 @@ function handleClose() {
               {{ deletionResult.result.path }}
             </span>
           </div>
+
+          <p v-if="deletionResult.result.ignored_archive" class="px-3 py-2.5 text-xs break-all">Ignored files saved to {{ deletionResult.result.ignored_archive }}</p>
 
           <!-- Branch deleted -->
           <div class="px-3 py-2.5 flex items-center gap-3">

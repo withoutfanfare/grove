@@ -7,7 +7,7 @@
  * the chosen options. The actual deletion + progress is handled by the parent
  * via the shared OperationProgressPanel.
  */
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onScopeDispose } from 'vue'
 import type { Worktree, CheckState } from '../types'
 import { SButton, SModal, SCheckbox } from '@stuntrocket/ui'
 import { useWt } from '../composables'
@@ -20,9 +20,10 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
-  confirm: [options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }]
+  confirm: [targets: string[], options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored: boolean }]
 }>()
 
+const keepIgnored = ref(false)
 const deleteBranch = ref(false)
 const dropDatabase = ref(false)
 const skipBackup = ref(false)
@@ -30,63 +31,68 @@ const skipBackup = ref(false)
 const count = computed(() => props.worktrees.length)
 const dirtyWorktrees = computed(() => props.worktrees.filter((w) => w.dirty))
 
-// Read-only preflight per worktree (the same gate rm re-runs); anything not "clear" blocks the batch.
 const wtApi = useWt()
-const verdicts = ref<Record<string, { state: CheckState; reason: string }>>({})
+const target = (w: Worktree) => w.branch || w.path
+const verdicts = ref(new Map<string, { state: CheckState; reason: string }>())
+const ready = computed(() => props.worktrees.filter(w => verdicts.value.get(w.path)?.state === 'clear'))
+const active = ref(new Set<string>())
+const checked = computed(() => verdicts.value.size)
 const checking = ref(false)
 let run = 0
 
-const target = (w: Worktree) => w.branch || w.path
-const notClear = computed(() =>
-  props.worktrees.filter((w) => verdicts.value[target(w)]?.state !== 'clear').map((w) => ({
-    name: w.branch || w.path,
-    reason: verdicts.value[target(w)]?.reason ?? 'not checked',
-  }))
-)
-const canConfirm = computed(() => !checking.value && props.worktrees.length > 0 && notClear.value.length === 0)
-
 async function runPreflight() {
   const current = ++run
-  checking.value = true
-  const next: typeof verdicts.value = {}
-  for (const w of props.worktrees) {
-    try {
-      const result = await wtApi.getRemovalPreflight(props.repoName, target(w), deleteBranch.value, dropDatabase.value, undefined, dropDatabase.value && skipBackup.value)
-      const failing = result?.checks.filter((c) => c.state !== 'clear').map((c) => c.message).join('; ')
-      next[target(w)] = result
-        ? { state: result.verdict, reason: failing || result.verdict }
-        : { state: 'unknown', reason: 'the safety check returned no result' }
-    } catch (e) {
-      next[target(w)] = { state: 'unknown', reason: `safety check unavailable: ${wtApi.toWtError(e).message}` }
+  verdicts.value = new Map()
+  active.value = new Set()
+  checking.value = props.isOpen && count.value > 0
+  if (!checking.value) return
+
+  const queue = props.worktrees.values()
+  const repo = props.repoName
+  const options = [deleteBranch.value, dropDatabase.value, undefined, dropDatabase.value && skipBackup.value, keepIgnored.value] as const
+  async function checkNext() {
+    for (const w of queue) {
+      active.value.add(w.path)
+      let state: CheckState = 'unknown'
+      let reason = 'The safety check returned no result.'
+      try {
+        const result = await wtApi.getRemovalPreflight(repo, target(w), ...options)
+        if (result) {
+          state = result.verdict
+          reason = result.checks.filter(c => c.state !== 'clear')
+            .map(c => [c.label, c.message].filter(Boolean).join(' — ')).join('\n') || state
+        }
+      } catch (e) {
+        reason = wtApi.toWtError(e).message
+      }
+      if (current !== run) return
+      active.value.delete(w.path)
+      verdicts.value.set(w.path, { state, reason })
     }
-    if (current !== run) return
   }
-  verdicts.value = next
-  checking.value = false
+  await Promise.all(Array.from({ length: Math.min(3, count.value) }, checkNext))
+  if (current === run) checking.value = false
 }
 
-watch([deleteBranch, dropDatabase, skipBackup, () => props.repoName, () => props.worktrees.map(target)], () => {
-  if (props.isOpen) void runPreflight()
+watch(() => props.isOpen, open => {
+  if (open) {
+    keepIgnored.value = false
+    deleteBranch.value = false
+    dropDatabase.value = false
+    skipBackup.value = false
+  }
 })
 
-// Reset options each time the dialog opens
-watch(
-  () => props.isOpen,
-  (open) => {
-    if (open) {
-      // Keep branches unless asked: deleting them is a separate, unrecoverable choice.
-      deleteBranch.value = false
-      dropDatabase.value = false
-      skipBackup.value = false
-      void runPreflight()
-    }
-  },
-  { immediate: true }
-)
+// A background refresh replaces the row objects even when the selection is identical.
+watch([() => props.isOpen, () => props.repoName,
+  () => JSON.stringify(props.worktrees.map(w => [w.path, w.branch]).sort()),
+  deleteBranch, dropDatabase, skipBackup, keepIgnored], runPreflight, { immediate: true })
+onScopeDispose(() => { run++ })
 
 function handleConfirm() {
-  if (!canConfirm.value) return
-  emit('confirm', {
+  if (!ready.value.length) return
+  emit('confirm', ready.value.map(target), {
+    keepIgnored: keepIgnored.value,
     deleteBranch: deleteBranch.value,
     dropDb: dropDatabase.value,
     skipBackup: dropDatabase.value && skipBackup.value,
@@ -113,23 +119,34 @@ function handleConfirm() {
     <div class="space-y-5">
       <div class="space-y-1">
         <p class="text-text-secondary text-sm leading-relaxed">
-          Deletes these {{ count }} worktree folder{{ count === 1 ? '' : 's' }}. This cannot be undone.
-          Branches are {{ deleteBranch ? 'also deleted (Git refuses unmerged ones)' : 'kept' }}.
+          Only folders marked ready will be deleted. This cannot be undone.
+          {{ deleteBranch ? 'Their local branches will also be requested for deletion.' : 'Their branches will be kept.' }}
         </p>
-        <ul class="text-xs text-text-muted font-mono max-h-28 overflow-y-auto space-y-0.5" data-testid="batch-targets">
-          <li v-for="wt in worktrees" :key="wt.path" class="truncate" :title="wt.path">{{ wt.path }}<template v-if="wt.branch"> ({{ wt.branch }})</template></li>
-        </ul>
       </div>
 
-      <div class="p-3 rounded-lg bg-surface-overlay/50 space-y-1" data-testid="batch-preflight" role="status">
-        <p v-if="checking" class="text-xs text-text-muted">Running safety checks…</p>
-        <template v-else-if="notClear.length">
-          <p class="text-xs text-danger">{{ notClear.length }} cannot be removed right now, so nothing will run:</p>
-          <ul class="text-xs text-text-muted space-y-0.5">
-            <li v-for="item in notClear" :key="item.name"><span class="font-mono text-text-secondary">{{ item.name }}</span> — {{ item.reason }}</li>
-          </ul>
-        </template>
-        <p v-else class="text-xs text-text-muted">All safety checks passed just now. They run again for each worktree during deletion.</p>
+      <div class="p-3 rounded-lg bg-surface-overlay/50 space-y-2" data-testid="batch-preflight">
+        <p role="status" class="text-sm text-text-primary">
+          Checked {{ checked }} of {{ count }} · {{ ready.length }} ready
+        </p>
+        <p v-if="checking" class="text-xs text-text-muted">
+          Checking local files (including ignored files), commits, locks, active sessions, the current site, branch protection and database settings.
+        </p>
+        <ul class="max-h-48 overflow-y-auto text-xs space-y-1" data-testid="batch-targets">
+          <li v-for="wt in worktrees" :key="wt.path" class="break-words">
+            <details v-if="verdicts.has(wt.path) && verdicts.get(wt.path)?.state !== 'clear'">
+              <summary class="cursor-pointer text-warning">{{ target(wt) }} · {{ verdicts.get(wt.path)?.state === 'unknown' ? 'Could not check' : 'Blocked' }}</summary>
+              <p class="text-text-muted">{{ wt.path }}</p>
+              <p class="text-text-secondary whitespace-pre-wrap">{{ verdicts.get(wt.path)?.reason }}</p>
+            </details>
+            <span v-else class="text-text-secondary" :title="wt.path">
+              {{ target(wt) }} · {{ verdicts.has(wt.path) ? 'Ready' : active.has(wt.path) ? 'Checking…' : 'Pending' }}
+            </span>
+          </li>
+        </ul>
+        <p v-if="checked > ready.length" class="text-xs text-text-muted">
+          Expand a row to see why Grove skipped it.
+        </p>
+        <SButton v-if="!checking && checked > ready.length" variant="ghost" @click="runPreflight">Check again</SButton>
       </div>
 
       <!-- Dirty warning -->
@@ -156,7 +173,7 @@ function handleConfirm() {
         <SCheckbox
           v-model="deleteBranch"
           label="Also delete the branches"
-          description="Off by default. Git refuses to delete unmerged branches"
+          description="Off by default. Applies to the ready worktrees only."
         />
         <SCheckbox
           v-model="dropDatabase"
@@ -180,14 +197,19 @@ function handleConfirm() {
             />
           </div>
         </Transition>
+        <SCheckbox
+          v-model="keepIgnored"
+          label="Keep ignored files in a recovery archive"
+          description="Allow removal when only ignored files remain. Grove compresses them in ~/.grove/recovery/ignored before deleting."
+        />
       </div>
     </div>
 
     <template #footer>
       <div class="flex items-center justify-end gap-3">
         <SButton variant="ghost" @click="emit('close')">Cancel</SButton>
-        <SButton variant="danger" data-testid="batch-delete-confirm" :disabled="!canConfirm" @click="handleConfirm">
-          Delete {{ count }}
+        <SButton variant="danger" data-testid="batch-delete-confirm" :disabled="!ready.length" @click="handleConfirm">
+          Delete {{ ready.length }} ready
         </SButton>
       </div>
     </template>

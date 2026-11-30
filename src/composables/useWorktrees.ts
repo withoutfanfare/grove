@@ -441,7 +441,7 @@ export function useWorktrees() {
           ...(response.result?.db_drop_requested ? ['Database drop was requested from hooks; Grove did not confirm it happened'] : []),
           ...(options.deleteBranch && response.result?.success && !response.result.branch_deleted ? ['Branch was kept: Git did not delete it'] : []),
         ],
-        details: response.result?.branch_deleted ? 'Branch deleted' : 'Branch kept',
+        details: [response.result?.branch_deleted ? 'Branch deleted' : 'Branch kept', response.result?.ignored_archive].filter(Boolean).join(' · '),
       });
       // Refresh the worktree list after removal
       await fetchWorktreesInternal(options.repo);
@@ -636,7 +636,7 @@ export function useWorktrees() {
   async function removeSelectedWorktrees(
     repoName: string,
     branches: string[],
-    options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean },
+    options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored?: boolean },
     operationId?: string
   ): Promise<RemoveSelectedResult | null> {
     try {

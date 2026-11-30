@@ -262,13 +262,30 @@ describe('Dashboard batch selection', () => {
     store.setSelection(['/r/a', '/r/b'])
     await nextTick()
 
-    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', { deleteBranch: true, dropDb: false, skipBackup: false })
+    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', ['feature/a'], { deleteBranch: true, dropDb: false, skipBackup: false })
     await flushPromises()
 
     expect(toasts.value.some(t => t.variant === 'error' && t.message.includes('invalid removal target'))).toBe(true)
     expect(toasts.value.some(t => t.variant === 'success')).toBe(false)
     expect(wrapper.findComponent(OperationProgressPanel).props('isOpen')).toBe(false)
     expect(store.selectedPaths.size).toBe(2)
+    wrapper.unmount()
+  })
+
+  it('deletes the confirmed subset and leaves skipped worktrees selected', async () => {
+    const { store, worktrees } = setUpBatchDelete(() => Promise.resolve({
+      repo: 'grove', worktrees: [{ branch: 'feature/a', success: true, message: 'Removed' }],
+      summary: { total: 1, succeeded: 1, failed: 0, cancelled: 0 },
+    }))
+    const wrapper = mountWithList()
+    await flushPromises()
+    store.setWorktrees(worktrees)
+    store.setSelection(['/r/a', '/r/b'])
+    await nextTick()
+    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', ['feature/a'], { deleteBranch: false, dropDb: false, skipBackup: false })
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('remove_selected_worktrees', expect.objectContaining({ branches: ['feature/a'] }))
+    expect([...store.selectedPaths]).toEqual(['/r/b'])
     wrapper.unmount()
   })
 
@@ -288,7 +305,7 @@ describe('Dashboard batch selection', () => {
     store.setSelection(['/r/a'])
     await nextTick()
 
-    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', { deleteBranch: true, dropDb: true, skipBackup: true })
+    wrapper.findComponent(BatchDeleteDialog).vm.$emit('confirm', ['feature/a'], { deleteBranch: true, dropDb: true, skipBackup: true })
     await flushPromises()
     toasts.value = []
     wrapper.findComponent(OperationProgressPanel).vm.$emit('retry')
@@ -298,11 +315,11 @@ describe('Dashboard batch selection', () => {
     const dialog = wrapper.findComponent(BatchDeleteDialog)
     expect(dialog.props('isOpen')).toBe(true)
     expect(dialog.props('worktrees')).toEqual([worktrees[0]])
-    dialog.vm.$emit('confirm', { deleteBranch: true, dropDb: false, skipBackup: false })
+    dialog.vm.$emit('confirm', ['feature/a'], { deleteBranch: true, dropDb: false, skipBackup: false })
     await flushPromises()
 
     const [firstCall, retryCall] = mockTauriInvoke.mock.calls.filter(c => c[0] === 'remove_selected_worktrees')
-    expect(retryCall[1]).toEqual({ repoName: 'grove', branches: ['feature/a'], deleteBranch: true, dropDb: false, skipBackup: false, operationId: expect.any(String) })
+    expect(retryCall[1]).toEqual({ repoName: 'grove', branches: ['feature/a'], deleteBranch: true, dropDb: false, skipBackup: false, keepIgnored: false, operationId: expect.any(String) })
     // A retry is a new run with its own ID, so stray events from the first run cannot touch it
     expect(retryCall[1].operationId).not.toBe(firstCall[1].operationId)
     expect(toasts.value.some(t => t.variant === 'error' && t.message.includes('sidecar exited'))).toBe(true)

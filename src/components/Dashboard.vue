@@ -640,13 +640,14 @@ function openBatchDeleteDialog() {
   showBatchDeleteDialog.value = true
 }
 
-async function handleBatchDeleteConfirm(options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }) {
+async function handleBatchDeleteConfirm(confirmed: string[], options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored: boolean }) {
   if (isBatchRunning.value) return
   showBatchDeleteDialog.value = false
   const repo = selectedRepoName.value
   if (!repo) return
   // Detached worktrees have no branch, so they are removed by their path.
-  const branches = batchDeleteWorktrees.value.map(wt => wt.branch || wt.path)
+  const selected = new Set(batchDeleteWorktrees.value.map(wt => wt.branch || wt.path))
+  const branches = confirmed.filter(target => selected.has(target))
   if (branches.length === 0) return
 
   batchRepo.value = repo
@@ -689,7 +690,6 @@ function reportBatchRemoval(result: RemoveSelectedResult | null) {
     // and the store prunes the successfully-deleted paths on the next refresh.
   } else {
     toast.success(`Deleted ${succeeded} worktree${succeeded === 1 ? '' : 's'}`)
-    selection.clear()
   }
 }
 

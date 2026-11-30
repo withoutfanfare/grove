@@ -250,6 +250,7 @@ describe('useWt', () => {
         deleteBranch: true,
         dropDb: false,
         skipBackup: false,
+        keepIgnored: false,
         force: false,
       })
     })

@@ -189,6 +189,8 @@ pub struct CreateWorktreeResponse {
 /// Result from `wt rm <repo> <branch> --json`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoveWorktreeResult {
+    #[serde(default)]
+    pub ignored_archive: String,
     /// Whether the removal succeeded
     pub success: bool,
     /// Repository name

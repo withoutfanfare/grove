@@ -814,12 +814,16 @@ pub fn remove_worktree(
     delete_branch: bool,
     drop_db: bool,
     skip_backup: bool,
+    keep_ignored: bool,
     force: bool,
 ) -> WtResult<crate::types::RemoveWorktreeResponse> {
     validate_repo_name(repo_name)?;
     let target = removal_target_arg(branch)?;
 
     let mut args = vec!["rm"];
+    if keep_ignored {
+        args.push("--keep-ignored");
+    }
 
     if force {
         args.push("--allow-protected");
@@ -1300,7 +1304,7 @@ pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
     branches: Vec<String>,
     delete_branch: bool,
     drop_db: bool,
-    skip_backup: bool, operation_id: &str) -> WtResult<RemoveSelectedResult> {
+    skip_backup: bool, keep_ignored: bool, operation_id: &str) -> WtResult<RemoveSelectedResult> {
     validate_repo_name(repo_name)?;
     for branch in &branches {
         removal_target_arg(branch)?;
@@ -1335,12 +1339,16 @@ pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
             continue;
         }
 
-        emit_progress(app, "remove_all", current, total, branch, "in_progress", None);
+        let details = keep_ignored.then(|| "Checking worktree and archiving any ignored files".to_string());
+        emit_progress(app, "remove_all", current, total, branch, "in_progress", details);
 
-        match remove_worktree(app, repo_name, branch, delete_branch, drop_db, skip_backup, false) {
+        match remove_worktree(app, repo_name, branch, delete_branch, drop_db, skip_backup, keep_ignored, false) {
             Ok(resp) if resp.result.success => {
                 let deleted = resp.result.branch_deleted;
                 let mut details = if deleted { "Worktree removed; branch deleted" } else { "Worktree removed; branch retained" }.to_string();
+                if !resp.result.ignored_archive.is_empty() {
+                    details.push_str(&format!(" · Ignored files saved to {}", resp.result.ignored_archive));
+                }
                 if resp.result.db_drop_requested {
                     details.push_str("; database drop requested (outcome unconfirmed)");
                 }

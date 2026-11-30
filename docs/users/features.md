@@ -167,6 +167,14 @@ Click the **⋯** button on any worktree card for the full set of actions. (Righ
 - **Lock Worktree / Unlock Worktree** - Lock a worktree so it cannot be removed (the CLI refuses even with force). Unlock asks for confirmation.
 - **Delete Worktree** - Remove it, after the removal safety check and a confirmation. Disabled while the worktree is locked.
 
+### Delete selected worktrees
+
+Select the worktrees and choose **Delete**. The dialog shows how many have been checked. **Delete N ready** removes only the named rows marked **Ready**, even while others are still being checked. Pending and blocked worktrees stay selected. Expand a blocked row for its reason, or choose **Check again** after resolving it.
+
+Git-ignored files can include local settings and databases as well as dependencies. Select **Keep ignored files in a recovery archive** to allow deletion when these files are the only obstacle. On confirmation, Grove writes a private compressed archive under `~/.grove/recovery/ignored/` and checks it against the files before removal. If the archive fails or the files change, Grove stops that worktree. The deletion result and Activity show the archive path. To recover files, unpack the archive into an empty folder. Archives use local disk space until you remove them yourself.
+
+Ordinary edits, untracked files, commits missing from local remote-tracking branches, locks and active sessions can each block removal. Grove also checks the current site, protected branches and, if you request a database drop, database ownership. The checks run again during deletion.
+
 ## Header Actions
 
 ### Refresh Button

@@ -208,6 +208,7 @@ export interface CreateWorktreeResponse {
  * Result from removing a worktree
  */
 export interface RemoveWorktreeResult {
+  ignored_archive?: string;
   /** Whether the removal succeeded */
   success: boolean;
   /** Repository name */
@@ -344,6 +345,7 @@ export interface CreateWorktreeOptions {
  * Options for removing a worktree
  */
 export interface RemoveWorktreeOptions {
+  keepIgnored?: boolean;
   /** Repository name */
   repo: string;
   /** Branch name to remove */

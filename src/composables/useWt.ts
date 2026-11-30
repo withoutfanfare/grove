@@ -179,6 +179,7 @@ export function useWt() {
       deleteBranch: options.deleteBranch ?? false,
       dropDb: options.dropDb ?? false,
       skipBackup: options.skipBackup ?? false,
+      keepIgnored: options.keepIgnored ?? false,
       force: options.force ?? false,
     });
   }
@@ -299,9 +300,10 @@ export function useWt() {
     deleteBranch: boolean,
     dropDb: boolean,
     allowProtected?: boolean,
-    noBackup = false
+    noBackup = false,
+    keepIgnored = false
   ): Promise<RemovalPreflight> {
-    return await invoke<RemovalPreflight>('get_removal_preflight', { repoName, branch, deleteBranch, dropDb, allowProtected, noBackup });
+    return await invoke<RemovalPreflight>('get_removal_preflight', { repoName, branch, deleteBranch, dropDb, allowProtected, noBackup, keepIgnored });
   }
 
   /**
@@ -324,7 +326,7 @@ export function useWt() {
   async function removeSelectedWorktrees(
     repoName: string,
     branches: string[],
-    options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean },
+    options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored?: boolean },
     operationId?: string
   ): Promise<RemoveSelectedResult> {
     return await invoke<RemoveSelectedResult>('remove_selected_worktrees', {
@@ -333,6 +335,7 @@ export function useWt() {
       deleteBranch: options.deleteBranch,
       dropDb: options.dropDb,
       skipBackup: options.skipBackup,
+      keepIgnored: options.keepIgnored ?? false,
       operationId,
     });
   }
