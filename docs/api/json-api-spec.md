@@ -160,7 +160,9 @@ Response: `{ "path", "url", "branch", "database" }`, all strings. Hooks run as p
 grove rm <repo> <branch> --json
 ```
 
-Response: `{ "success": true, "repo", "branch", "path", "branch_deleted": boolean, "db_drop_requested": boolean }`.
+Response: `{ "success": true, "repo", "branch", "path", "branch_deleted": boolean, "db_drop_requested": boolean, "ignored_archive": string }`.
+
+With `--keep-ignored`, `ignored_archive` gives the path to the verified compressed archive. It is empty when no archive was needed. A failed archive or a change to the ignored files before removal stops that worktree with `RECOVERY_FAILED`. Pass the same option to `removal-check` for a read-only preview.
 
 A locked worktree is refused even with `-f`: the command fails with `WORKTREE_LOCKED` (exit 6). Other safety refusals use `REMOVAL_BLOCKED` or `WORKTREE_IN_USE` (exit 6) and `PROTECTED_BRANCH` (exit 4).
 
