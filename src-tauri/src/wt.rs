@@ -348,6 +348,7 @@ const SIDECAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300)
 
 fn sidecar_timeout(args: &[&str]) -> std::time::Duration {
     match args.first().copied() {
+        Some("removal-check") => std::time::Duration::from_secs(60),
         Some("add" | "clone" | "rm" | "pull" | "pull-all" | "sync" | "prune" | "prune-execute" | "repair" | "register") =>
             std::time::Duration::from_secs(2 * 60 * 60),
         _ => SIDECAR_TIMEOUT,
@@ -2299,6 +2300,7 @@ mod tests {
         for op in ["add", "clone", "rm", "pull", "sync", "prune-execute"] {
             assert!(sidecar_timeout(&[op]) > sidecar_timeout(&["ls"]));
         }
+        assert_eq!(sidecar_timeout(&["removal-check"]).as_secs(), 60);
     }
 
     #[test]

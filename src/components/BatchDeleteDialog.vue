@@ -63,7 +63,8 @@ async function runPreflight() {
             .map(c => [c.label, c.message].filter(Boolean).join(' — ')).join('\n') || state
         }
       } catch (e) {
-        reason = wtApi.toWtError(e).message
+        const error = wtApi.toWtError(e)
+        reason = error.code === 'TIMEOUT' ? 'The check took longer than a minute. Choose Check again to retry.' : error.message
       }
       if (current !== run) return
       active.value.delete(w.path)
