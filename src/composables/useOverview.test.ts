@@ -216,6 +216,21 @@ describe('useOverview', () => {
     expect(healthCallCount()).toBe(2)
   })
 
+  it('still runs the follow-up after a run that fails', async () => {
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockCommands({ demo: [makeWorktree()] })
+    vi.spyOn(useOverviewStore(), 'markExpensiveRefreshed').mockImplementationOnce(() => { throw new Error('boom') })
+    const first = useOverview().refreshAll()
+    const followUp = useOverview().refreshAll({ force: true })
+    await expect(first).rejects.toThrow('boom')
+    await followUp
+    // A later request during a new run must queue its own follow-up, not reuse a dead one.
+    const third = useOverview().refreshAll()
+    const fourth = useOverview().refreshAll({ force: true })
+    await Promise.all([third, fourth])
+    expect(mockTauriInvoke.mock.calls.filter(call => call[0] === 'list_worktrees')).toHaveLength(4)
+  })
+
   it('drops a queued listing when the cache resets before a worker frees up', async () => {
     const worktreeStore = useWorktreeStore()
     const names = ['a', 'b', 'c', 'd']

@@ -118,7 +118,8 @@ export function useOverview() {
       if (opts?.force) forcedFollowUps.add(overviewStore);
       let next = followUps.get(overviewStore);
       if (!next) {
-        next = pending.then(() => {
+        // A failed run must still clear this entry and run the follow-up.
+        next = pending.catch(() => {}).then(() => {
           followUps.delete(overviewStore);
           return refreshAll({ force: forcedFollowUps.delete(overviewStore) });
         });

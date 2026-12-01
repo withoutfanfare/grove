@@ -368,18 +368,19 @@ npm install && npm run build
 echo "✓ $GROVE_BRANCH is ready to go"</code></pre>
 
           <h3>Example: Database Per Branch</h3>
-          <p>Create an isolated database for each worktree, and drop it on removal:</p>
+          <p>Create an isolated database for each worktree, and drop it on removal. Use Grove's <code>GROVE_DB_NAME</code>, which is unique to each worktree; a name built from the branch can match another worktree's (<code>feature/foo</code> and <code>feature_foo</code>).</p>
           <pre><code># post-add.d/01-create-db.sh
 #!/bin/bash
 set -e
-DB_NAME="myapp_${GROVE_BRANCH//[^a-zA-Z0-9]/_}"
+DB_NAME="${GROVE_DB_NAME:?no database recorded for this worktree}"
 mysql -u root -e "CREATE DATABASE IF NOT EXISTS $DB_NAME"
 cd "$GROVE_PATH"
 sed -i '' "s/DB_DATABASE=.*/DB_DATABASE=$DB_NAME/" .env
 php artisan migrate --seed</code></pre>
           <pre><code># pre-rm.d/01-drop-db.sh
 #!/bin/bash
-DB_NAME="myapp_${GROVE_BRANCH//[^a-zA-Z0-9]/_}"
+[ -n "$GROVE_DB_NAME" ] || exit 0  # no database recorded for this worktree
+DB_NAME="$GROVE_DB_NAME"
 mysql -u root -e "DROP DATABASE IF EXISTS $DB_NAME"
 echo "Dropped database $DB_NAME"</code></pre>
 

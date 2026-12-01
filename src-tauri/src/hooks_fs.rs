@@ -578,10 +578,20 @@ pub fn set_hook_executable(
 ) -> Result<HookScriptMeta, WtError> {
     let (canonical, target, event, scope, repo) = resolve_hook(path, hooks_dir, false)?;
 
-    // Act on the checked target, not the link: a link retargeted since the check must not be followed.
-    let metadata = fs::symlink_metadata(&target).map_err(|e| {
+    // Read and change the mode through one handle opened without following links, so a file
+    // swapped for a symlink since the check is refused rather than having its target changed.
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&target)
+        .map_err(|e| WtError::new("IO_ERROR", format!("Failed to open hook: {}", e)))?;
+    let metadata = file.metadata().map_err(|e| {
         WtError::new("IO_ERROR", format!("Failed to read file metadata: {}", e))
     })?;
+    if !metadata.is_file() {
+        return Err(WtError::new("INVALID_PATH", "File is not a lifecycle hook"));
+    }
 
     let mut perms = metadata.permissions();
     let current_mode = perms.mode();
@@ -595,7 +605,7 @@ pub fn set_hook_executable(
     };
 
     perms.set_mode(new_mode);
-    fs::set_permissions(&target, perms).map_err(|e| {
+    file.set_permissions(perms).map_err(|e| {
         WtError::new("IO_ERROR", format!("Failed to set permissions: {}", e))
     })?;
 

@@ -2161,7 +2161,7 @@ fn markdown_text(text: &str) -> String {
     text.chars().fold(String::new(), |mut out, c| {
         match c {
             '\r' | '\n' => out.push(' '),
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' => { out.push('\\'); out.push(c) }
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' => { out.push('\\'); out.push(c) }
             _ => out.push(c),
         }
         out
@@ -2505,6 +2505,7 @@ mod tests {
         assert!(!report.contains("| ? | 0 |"));
         assert!(report.contains("(/fixture/one # split)"));
         assert_eq!(markdown_text("/tmp/_parked_/<draft>|x"), "/tmp/\\_parked\\_/\\<draft\\>\\|x");
+        assert_eq!(markdown_text("/tmp/A&amp;B"), "/tmp/A\\&amp;B");
         let json = serde_json::to_value(&health).unwrap();
         assert_eq!(json["worktrees"][0]["path"], "/fixture/one");
         assert_eq!(json["issues"][0]["path"], "/fixture/one\n# split");
