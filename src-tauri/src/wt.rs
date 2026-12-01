@@ -1471,6 +1471,10 @@ pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle
         branch_names,
     );
 
+    for (item, wt) in op_state.items.iter_mut().zip(&worktrees) {
+        item.path = Some(wt.path.clone());
+    }
+
     // Save initial state
     op_state.id = operation_id.to_string();
     save_checkpoint(app, &op_state);
@@ -1666,6 +1670,11 @@ pub fn resume_pull_all_operation(
         return Ok(build_pull_all_result_from_state(&op_state));
     }
 
+    // Resume only targets still checked out where they were confirmed.
+    let worktrees = get_worktrees(app, &repo_name)?;
+    let confirmed_paths: std::collections::HashMap<String, Option<String>> =
+        op_state.items.iter().map(|item| (item.name.clone(), item.path.clone())).collect();
+
     // Mark operation as running again
     op_state.status = OperationStatus::Running;
     save_checkpoint(app, &op_state);
@@ -1723,7 +1732,11 @@ pub fn resume_pull_all_operation(
 
         emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
 
-        let result = pull_worktree(app, &repo_name, branch).and_then(require_successful_pull);
+        let result = confirmed_paths.get(branch).cloned().flatten()
+            .ok_or_else(|| WtError::new("TARGETS_CHANGED", "This pull was started by an older version of Grove. Refresh and confirm the pull again."))
+            .and_then(|path| confirmed_pull_branch(&worktrees, branch, &path).map(str::to_string))
+            .and_then(|resolved| pull_worktree(app, &repo_name, &resolved))
+            .and_then(require_successful_pull);
 
         match result {
             Ok(pull_result) => {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::fs_safety::{
-    canonicalise_existing, delete_file, ensure_within_root, get_file_meta,
+    canonicalise_existing, delete_file, get_file_meta,
     get_wt_config_dir, read_text_file, validate_hook_filename, write_text_file_atomic,
 };
 use crate::types::WtError;
@@ -506,8 +506,10 @@ pub fn create_hook(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(io_error(e)),
         }
-        parent = parent.canonicalize().map_err(io_error)?;
-        ensure_within_root(&parent, &root)?;
+        // A linked event folder would hide the hook from the editor, which classifies by real location.
+        if parent.canonicalize().map_err(io_error)? != parent {
+            return Err(WtError::new("INVALID_PATH", "This hook folder is a link, so Grove could not manage a hook created in it"));
+        }
     }
     let path = parent.join(path.file_name().unwrap());
 
@@ -574,9 +576,10 @@ pub fn set_hook_executable(
     executable: bool,
     hooks_dir: Option<&str>,
 ) -> Result<HookScriptMeta, WtError> {
-    let (canonical, _, event, scope, repo) = resolve_hook(path, hooks_dir, false)?;
+    let (canonical, target, event, scope, repo) = resolve_hook(path, hooks_dir, false)?;
 
-    let metadata = fs::metadata(&canonical).map_err(|e| {
+    // Act on the checked target, not the link: a link retargeted since the check must not be followed.
+    let metadata = fs::symlink_metadata(&target).map_err(|e| {
         WtError::new("IO_ERROR", format!("Failed to read file metadata: {}", e))
     })?;
 
@@ -592,7 +595,7 @@ pub fn set_hook_executable(
     };
 
     perms.set_mode(new_mode);
-    fs::set_permissions(&canonical, perms).map_err(|e| {
+    fs::set_permissions(&target, perms).map_err(|e| {
         WtError::new("IO_ERROR", format!("Failed to set permissions: {}", e))
     })?;
 
@@ -712,6 +715,28 @@ mod tests {
         std::os::unix::fs::symlink(outside.path().join("missing.sh"), &link).unwrap();
         delete_hook(link.to_str().unwrap(), hooks).unwrap();
         assert!(link.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn linked_hook_folders_and_permission_changes_stay_on_checked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        std::os::unix::fs::symlink(root.join("shared"), root.join("post-add.d")).unwrap();
+        let hooks = root.to_str();
+        let refused = create_hook(hooks, HookEvent::PostAdd, HookScope::GlobalD, None, "01-setup.sh", "#!/bin/sh\n");
+        assert_eq!(refused.unwrap_err().code, "INVALID_PATH");
+        assert!(!root.join("shared/01-setup.sh").exists());
+
+        fs::create_dir_all(root.join("post-rm.d")).unwrap();
+        let script = root.join("shared/run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("post-rm.d/01-run");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        set_hook_executable(link.to_str().unwrap(), false, hooks).unwrap();
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     }
 
     #[test]

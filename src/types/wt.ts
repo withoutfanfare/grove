@@ -715,6 +715,8 @@ export interface OperationItem {
   message?: string;
   /** ISO-8601 timestamp when this item completed (if completed) */
   completed_at?: string;
+  /** Folder the user confirmed for this item */
+  path?: string;
 }
 
 /**

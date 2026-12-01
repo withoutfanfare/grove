@@ -71,7 +71,8 @@ async function runPreflight() {
           // Read the checks before trusting the verdict: a malformed reply must stay 'unknown'.
           reason = result.checks.filter(c => c.state !== 'clear')
             .map(c => [c.label, c.message].filter(Boolean).join(' — ')).join('\n') || result.verdict
-          state = result.verdict
+          // A clear verdict beside a failed check is contradictory, so it is not trusted.
+          state = result.verdict === 'clear' && result.checks.some(c => c.state !== 'clear') ? 'unknown' : result.verdict
         }
       } catch (e) {
         const error = wtApi.toWtError(e)

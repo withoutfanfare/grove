@@ -772,10 +772,11 @@ async function handleOpenInTerminal(path: string) {
 function closeAllModals() {
   if (showCommandPalette.value) {
     showCommandPalette.value = false
+  } else if (showBatchDeleteDialog.value) {
+    // Before the progress panel: a retry dialog sits over it and must not discard its failures.
+    showBatchDeleteDialog.value = false
   } else if (showProgressPanel.value) {
     handleProgressPanelClose()
-  } else if (showBatchDeleteDialog.value) {
-    showBatchDeleteDialog.value = false
   } else if (showPruneDialog.value) {
     showPruneDialog.value = false
   } else if (showActivityPanel.value) {

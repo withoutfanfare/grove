@@ -259,7 +259,19 @@ async function runBulkPull(items: BulkPullItem[]): Promise<void> {
   }
 }
 
+// Set from the first click until the pull starts or is declined, so a second click cannot queue another.
+let preparingPull = false
 async function handlePullAllBehind() {
+  if (isBulkPulling.value || preparingPull) return
+  preparingPull = true
+  try {
+    await pullAllBehind()
+  } finally {
+    preparingPull = false
+  }
+}
+
+async function pullAllBehind() {
   const repos = repositories.value.map(repo => repo.name)
   await refreshRepos(repos)
   // behindAttention is sorted by repo then branch, so a sequential walk

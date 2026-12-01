@@ -738,6 +738,9 @@ pub struct OperationItem {
     /// ISO-8601 timestamp when this item completed (if completed)
     #[serde(default)]
     pub completed_at: Option<String>,
+    /// Folder the user confirmed for this item; a resumed pull refuses a branch that has moved
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 impl OperationItem {
@@ -748,6 +751,7 @@ impl OperationItem {
             status: ItemStatus::Pending,
             message: None,
             completed_at: None,
+            path: None,
         }
     }
 

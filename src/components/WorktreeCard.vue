@@ -358,7 +358,7 @@ async function handleOpenAll() {
         :class="{
           'wt-select-checkbox--visible': selectionActive,
           'wt-select-checkbox--checked': isSelected,
-          'wt-select-checkbox--disabled': !isSelectable,
+          'wt-select-checkbox--disabled': !canToggleSelection,
         }"
         @click="handleCheckboxClick"
       >

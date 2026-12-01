@@ -1353,7 +1353,11 @@ pub fn derive_repo_name(url: String) -> Option<String> {
 /// Run `gh` by name so the OS search skips a candidate it cannot launch
 /// (no permission, broken shim) and tries the next directory.
 fn gh_command(dirs: impl Iterator<Item = PathBuf>) -> Result<Command, WtError> {
-    let path = std::env::join_paths(dirs.filter(|dir| dir.is_absolute()))
+    let dirs: Vec<PathBuf> = dirs.filter(|dir| dir.is_absolute()).collect();
+    if !dirs.iter().any(|dir| dir.join("gh").is_file()) {
+        return Err(WtError::new("GH_NOT_FOUND", "The GitHub CLI (gh) is not installed. Install it with: brew install gh"));
+    }
+    let path = std::env::join_paths(dirs)
         .map_err(|e| WtError::new("GH_NOT_FOUND", format!("Invalid PATH for the GitHub CLI: {}", e)))?;
     let mut cmd = Command::new("gh");
     cmd.env("PATH", path);
@@ -2225,6 +2229,7 @@ mod tests {
         let dirs = [broken.path().into(), "relative".into(), working.path().into()];
         let output = gh_command(dirs.into_iter()).unwrap().output().unwrap();
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+        assert_eq!(gh_command([broken.path().join("empty")].into_iter()).unwrap_err().code, "GH_NOT_FOUND");
     }
 
     #[test]

@@ -150,8 +150,10 @@ export function useOverview() {
   /** Re-fetch the cheap tier for specific repos only (after an action) */
   async function refreshRepos(repoNames: string[], includeChecks = false): Promise<void> {
     if (repoNames.length === 0) return;
+    const cache = worktreeStore.cacheGeneration;
     await refreshCheap(repoNames);
-    if (includeChecks) await refreshExpensive(repoNames, true);
+    // A reset during the listing makes repoNames stale: do not check them.
+    if (includeChecks && cache === worktreeStore.cacheGeneration) await refreshExpensive(repoNames, true);
   }
 
   return { refreshAll, refreshRepos };
