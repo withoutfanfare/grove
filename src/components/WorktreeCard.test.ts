@@ -330,6 +330,11 @@ describe('WorktreeCard locked worktrees', () => {
     expect(badge.attributes('title')).toContain('Events work still to finish')
   })
 
+  it('quotes a detached worktree path in the unlock command so the shell cannot expand it', () => {
+    const badge = mountLocked({ ...lockedWt, branch: '', path: "/repos/$HOME/it's" }).get('[data-testid="locked-badge"]')
+    expect(badge.attributes('title')).toContain(`git worktree unlock '/repos/$HOME/it'\\''s'`)
+  })
+
   it('shows no Locked badge on an unlocked worktree', () => {
     const wrapper = mountLocked({ ...lockedWt, locked: false, lock_reason: '' })
     expect(wrapper.find('[data-testid="locked-badge"]').exists()).toBe(false)

@@ -254,7 +254,7 @@ const isLocked = computed(() => props.worktree.locked === true)
 const lockTitle = computed(() =>
   `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it` +
   // shortcut: Grove can only unlock by branch; drop this once grove unlock accepts a folder path.
-  (props.worktree.branch ? '.' : ` with: git worktree unlock "${props.worktree.path}"`)
+  (props.worktree.branch ? '.' : ` with: git worktree unlock '${props.worktree.path.replace(/'/g, `'\\''`)}'`)
 )
 
 function handleToggleLock() {

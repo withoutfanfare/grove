@@ -348,7 +348,7 @@ async function openExternalDocs() {
           <p>Hooks are standard shell scripts. A few tips:</p>
           <ul>
             <li>Start with <code>#!/bin/bash</code> and <code>set -e</code> to fail on errors</li>
-            <li>Use the provided environment variables: <code>GROVE_REPO</code>, <code>GROVE_BRANCH</code>, <code>GROVE_BRANCH_SLUG</code>, <code>GROVE_PATH</code>, <code>GROVE_URL</code>, <code>GROVE_DB_NAME</code> (and <code>GROVE_HOOK_NAME</code>, the event name)</li>
+            <li>Use the provided environment variables: <code>GROVE_REPO</code>, <code>GROVE_BRANCH</code>, <code>GROVE_BRANCH_SLUG</code>, <code>GROVE_PATH</code>, <code>GROVE_URL</code>, <code>GROVE_DB_NAME</code> (and <code>GROVE_HOOK_NAME</code>, the event name). Removal hooks also get <code>GROVE_DROP_DB=true</code> and <code>GROVE_NO_BACKUP=true</code>, but only when those options were chosen</li>
             <li>For .d scripts, prefix filenames with two digits for ordering (e.g., <code>01-install.sh</code>, <code>02-migrate.sh</code>)</li>
             <li>Pre-hooks can prevent the operation by exiting with a non-zero status code</li>
           </ul>
@@ -377,8 +377,9 @@ mysql -u root -e "CREATE DATABASE IF NOT EXISTS $DB_NAME"
 cd "$GROVE_PATH"
 sed -i '' "s/DB_DATABASE=.*/DB_DATABASE=$DB_NAME/" .env
 php artisan migrate --seed</code></pre>
-          <pre><code># pre-rm.d/01-drop-db.sh
+          <pre><code># post-rm.d/01-drop-db.sh (runs only after the worktree is removed)
 #!/bin/bash
+[ "$GROVE_DROP_DB" = "true" ] || exit 0  # "Drop associated database" was not chosen
 [ -n "$GROVE_DB_NAME" ] || exit 0  # no database recorded for this worktree
 DB_NAME="$GROVE_DB_NAME"
 mysql -u root -e "DROP DATABASE IF EXISTS $DB_NAME"
