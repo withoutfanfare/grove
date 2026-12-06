@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 6 December 2026
+
+### Added
+
+- Detached worktrees (not on a branch) can be locked and unlocked from the actions menu.
+
+### Fixed
+
+- Lock and unlock act on the folder shown on the card. If its branch has moved to another folder since you confirmed, Grove refuses instead of unlocking the other folder.
+- Editing a disabled hook in Grove no longer re-enables it.
+- The Help page's hook examples now back up a database before it is dropped (unless "Skip database backup" is ticked), and tear down Docker services before the worktree folder is removed.
+
 ## [0.6.0] - 6 December 2026
 
 ### Added
