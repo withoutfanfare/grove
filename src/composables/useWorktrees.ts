@@ -539,30 +539,28 @@ export function useWorktrees() {
   /**
    * Lock a worktree so nothing removes it by mistake, or unlock it (after asking).
    */
-  async function setWorktreeLock(repo: string, branch: string, locked: boolean): Promise<boolean> {
-    if (!branch) {
-      toast.warning('Only a worktree on a branch can be locked from here.');
-      return false;
-    }
+  async function setWorktreeLock(repo: string, branch: string, path: string, locked: boolean): Promise<boolean> {
+    // The folder is the target: it names a detached worktree, and the CLI refuses if the branch moved.
+    const label = branch || path;
     if (!locked) {
-      const confirmed = await ask(`Unlock ${repo}/${branch}? It can then be deleted again.`, {
+      const confirmed = await ask(`Unlock ${repo}/${label}? It can then be deleted again.`, {
         title: 'Unlock worktree', okLabel: 'Unlock', cancelLabel: 'Cancel',
       }).catch((error) => {
-        toast.error(`${branch}: Could not ask to unlock: ${wt.toWtError(error).message}`);
+        toast.error(`${label}: Could not ask to unlock: ${wt.toWtError(error).message}`);
         return false;
       });
       if (!confirmed) return false;
     }
     try {
-      const result = await wt.setWorktreeLock(repo, branch, locked);
-      toast.success(`${branch}: ${result.locked ? 'Locked - it cannot be deleted until you unlock it' : 'Unlocked'}`);
-      recordActivity({ action: locked ? 'Lock' : 'Unlock', repo, target: branch, status: 'succeeded' });
+      const result = await wt.setWorktreeLock(repo, branch, path, locked);
+      toast.success(`${label}: ${result.locked ? 'Locked - it cannot be deleted until you unlock it' : 'Unlocked'}`);
+      recordActivity({ action: locked ? 'Lock' : 'Unlock', repo, target: label, status: 'succeeded' });
       await fetchWorktreesInternal(repo);
       return true;
     } catch (error) {
       const wtError = wt.toWtError(error);
-      recordActivity({ action: locked ? 'Lock' : 'Unlock', repo, target: branch, status: 'failed', details: wtError.message });
-      toast.error(`${branch}: ${wtError.message}`);
+      recordActivity({ action: locked ? 'Lock' : 'Unlock', repo, target: label, status: 'failed', details: wtError.message });
+      toast.error(`${label}: ${wtError.message}`);
       return false;
     }
   }

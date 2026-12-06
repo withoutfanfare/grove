@@ -2082,9 +2082,17 @@ pub fn repair_repository(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Re
 }
 
 /// Arguments for `grove lock|unlock`. The reason is user text, so it may not pose as a flag.
-pub(crate) fn worktree_lock_args<'a>(repo_name: &'a str, branch: &'a str, locked: bool, reason: &'a str) -> WtResult<Vec<&'a str>> {
+/// The folder is always passed, so the CLI acts on the worktree the user confirmed:
+/// with a branch it refuses if the branch moved, and without one it targets a detached worktree.
+pub(crate) fn worktree_lock_args(repo_name: &str, branch: &str, path: &str, locked: bool, reason: &str) -> WtResult<Vec<String>> {
     validate_repo_name(repo_name)?;
-    validate_branch_name(branch)?;
+    if !branch.is_empty() {
+        validate_branch_name(branch)?;
+    }
+    if !path.starts_with('/') {
+        return Err(WtError::new("INVALID_INPUT", "Worktree path must be absolute"));
+    }
+    let path_arg = removal_target_arg(path)?;
     let reason = reason.trim();
     if reason.starts_with('-') || reason.chars().any(|c| c.is_control()) || reason.chars().count() > 200 {
         return Err(WtError::new(
@@ -2092,11 +2100,15 @@ pub(crate) fn worktree_lock_args<'a>(repo_name: &'a str, branch: &'a str, locked
             "The lock reason must be one line of up to 200 characters and cannot start with '-'",
         ));
     }
-    let mut args = vec![if locked { "lock" } else { "unlock" }, repo_name, branch];
-    if locked && !reason.is_empty() {
-        args.push(reason);
+    let mut args = vec![if locked { "lock" } else { "unlock" }.to_string(), path_arg, repo_name.to_string()];
+    // A detached worktree passes '' as its branch, so a lock reason stays in its place.
+    if !branch.is_empty() || (locked && !reason.is_empty()) {
+        args.push(branch.to_string());
     }
-    args.push("--json");
+    if locked && !reason.is_empty() {
+        args.push(reason.to_string());
+    }
+    args.push("--json".to_string());
     Ok(args)
 }
 
@@ -2105,10 +2117,12 @@ pub fn set_worktree_lock(
     app: &tauri::AppHandle,
     repo_name: &str,
     branch: &str,
+    path: &str,
     locked: bool,
     reason: &str,
 ) -> WtResult<WorktreeLockResult> {
-    let args = worktree_lock_args(repo_name, branch, locked, reason)?;
+    let args = worktree_lock_args(repo_name, branch, path, locked, reason)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     execute_wt_json_result(app, &args)
 }
 
@@ -2347,11 +2361,15 @@ mod tests {
 
     #[test]
     fn lock_args_pass_the_reason_and_refuse_flag_like_text() {
-        assert_eq!(worktree_lock_args("scooda", "events-handover", true, " Events ").unwrap(), ["lock", "scooda", "events-handover", "Events", "--json"]);
-        assert_eq!(worktree_lock_args("scooda", "events-handover", true, "").unwrap(), ["lock", "scooda", "events-handover", "--json"]);
-        assert_eq!(worktree_lock_args("scooda", "events-handover", false, "ignored").unwrap(), ["unlock", "scooda", "events-handover", "--json"]);
-        assert!(worktree_lock_args("scooda", "events-handover", true, "-f").is_err());
-        assert!(worktree_lock_args("scooda", "events-handover", true, "two\nlines").is_err());
+        let p = "/r/scooda-worktrees/events";
+        assert_eq!(worktree_lock_args("scooda", "events-handover", p, true, " Events ").unwrap(), ["lock", "--path=/r/scooda-worktrees/events", "scooda", "events-handover", "Events", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "events-handover", p, true, "").unwrap(), ["lock", "--path=/r/scooda-worktrees/events", "scooda", "events-handover", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "events-handover", p, false, "ignored").unwrap(), ["unlock", "--path=/r/scooda-worktrees/events", "scooda", "events-handover", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "", p, true, "Spike").unwrap(), ["lock", "--path=/r/scooda-worktrees/events", "scooda", "", "Spike", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "", p, false, "").unwrap(), ["unlock", "--path=/r/scooda-worktrees/events", "scooda", "--json"]);
+        assert!(worktree_lock_args("scooda", "events-handover", p, true, "-f").is_err());
+        assert!(worktree_lock_args("scooda", "events-handover", p, true, "two\nlines").is_err());
+        assert!(worktree_lock_args("scooda", "events-handover", "relative", true, "").is_err());
     }
 
     #[test]

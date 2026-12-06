@@ -20,7 +20,7 @@ import { useRepoConfigStore } from '../stores/repoConfig'
 import { SKbd, SBadge, SDivider } from '@stuntrocket/ui'
 import { Dropdown, DropdownItem } from './ui'
 // Dropdown/DropdownItem kept custom — library SDropdownMenu has incompatible API (items prop vs slot-based)
-import { copyPath, copyBranch, copyUrl, copyCdCommand, copyToClipboard } from '../utils/clipboard'
+import { copyPath, copyBranch, copyUrl, copyCdCommand } from '../utils/clipboard'
 
 const props = defineProps<{
   worktree: Worktree
@@ -251,28 +251,12 @@ async function handleSync() {
 }
 
 const isLocked = computed(() => props.worktree.locked === true)
-// shortcut: Grove can only unlock by branch; drop this once grove unlock accepts a folder path.
-// -C lets the command run from any folder, not only inside the repository.
-const detachedUnlockCommand = computed(() => {
-  const quoted = `'${props.worktree.path.replace(/'/g, `'\\''`)}'`
-  return `git -C ${quoted} worktree unlock ${quoted}`
-})
 const lockTitle = computed(() =>
-  `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it` +
-  (props.worktree.branch ? '.' : ` with: ${detachedUnlockCommand.value}`)
+  `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it.`
 )
 
-async function handleCopyUnlockCommand() {
-  const result = await copyToClipboard(detachedUnlockCommand.value)
-  if (result.success) {
-    toast.success('Copied unlock command to clipboard')
-  } else {
-    toast.error('Failed to copy unlock command')
-  }
-}
-
 function handleToggleLock() {
-  void setWorktreeLock(props.repoName, props.worktree.branch, !isLocked.value)
+  void setWorktreeLock(props.repoName, props.worktree.branch, props.worktree.path, !isLocked.value)
 }
 
 function handleDelete() {
@@ -654,18 +638,12 @@ async function handleOpenAll() {
             <SDivider />
 
             <!-- Lock: stops Grove deleting this worktree by mistake -->
-            <DropdownItem v-if="worktree.branch" :disabled="isBusy" @click="() => { handleToggleLock(); close() }">
+            <DropdownItem :disabled="isBusy" @click="() => { handleToggleLock(); close() }">
               <svg class="w-4 h-4 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path v-if="isLocked" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z" />
                 <path v-else stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
               </svg>
               {{ isLocked ? 'Unlock Worktree' : 'Lock Worktree' }}
-            </DropdownItem>
-            <DropdownItem v-else-if="isLocked" data-testid="copy-unlock-command" @click="() => { handleCopyUnlockCommand(); close() }">
-              <svg class="w-4 h-4 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z" />
-              </svg>
-              Copy Unlock Command
             </DropdownItem>
 
             <!-- Danger zone -->
