@@ -3,12 +3,15 @@
 // This library provides the Rust backend for Grove.
 // It bridges the Vue frontend to the grove CLI tool via Tauri IPC commands.
 
+mod build_info;
 mod commands;
 mod config_files;
 mod fs_safety;
 mod hooks_fs;
 mod operation_state;
+mod process_runner;
 mod tray;
+mod trust_commands;
 mod types;
 mod watcher;
 mod wt;
@@ -34,7 +37,7 @@ use commands::{
     repair_repository, resume_operation, run_service_action, set_hook_executable,
     show_worktree_context_menu,
     start_watching, stop_watching,
-    switch_service_worktree, sync_worktree, unlock_repository, update_config_keys,
+    set_worktree_lock, switch_service_worktree, sync_worktree, unlock_repository, update_config_keys,
     write_config_file, write_hook,
 };
 
@@ -42,6 +45,45 @@ use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A packaged, read-only startup check exercises the exact sidecar resolver
+    // and execution path without opening windows or starting normal UI work.
+    let startup_check = std::env::args().any(|arg| arg == "--check-bundled-cli");
+    let mut context = tauri::generate_context!();
+    if startup_check {
+        context.config_mut().app.windows.clear();
+        tauri::Builder::default()
+            .plugin(tauri_plugin_shell::init())
+            .setup(|app| {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let result = wt::get_version(&handle).and_then(|version| {
+                        wt::get_repositories(&handle).map(|repos| serde_json::json!({
+                            "success": true,
+                            "app_version": env!("CARGO_PKG_VERSION"),
+                            "cli_version": version,
+                            "repository_count": repos.len(),
+                            "source": "bundled-sidecar"
+                        }))
+                    });
+                    let code = if result.is_ok() { 0 } else { 1 };
+                    let output = match result {
+                        Ok(output) => output,
+                        Err(error) => serde_json::json!({ "success": false, "error": error }),
+                    };
+                    println!("{}", output);
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
+                    // This diagnostic has no stores or windows to close. On
+                    // macOS the event loop can return zero after exit(1), so
+                    // finish the process with the actual probe result.
+                    std::process::exit(code);
+                });
+                Ok(())
+            })
+            .run(context)
+            .expect("error while checking the bundled CLI");
+        return;
+    }
     let builder = tauri::Builder::default();
 
     // Single instance must be registered first
@@ -100,6 +142,7 @@ pub fn run() {
 
             Ok(())
         })
+        .on_menu_event(commands::handle_worktree_menu_event)
         .invoke_handler(tauri::generate_handler![
             // Repository and worktree commands
             list_repositories,
@@ -137,6 +180,7 @@ pub fn run() {
             clone_repository,
             repair_repository,
             unlock_repository,
+            set_worktree_lock,
             generate_report,
             save_report_to_desktop,
             derive_repo_name,
@@ -181,13 +225,18 @@ pub fn run() {
             set_hook_executable,
             // System tray
             refresh_tray_menu,
+            tray::set_tray_badge,
             // Context menus
             show_worktree_context_menu,
             // Auto-updater
+            trust_commands::get_prune_plan,
+            trust_commands::prune_repo_confirmed,
+            trust_commands::get_removal_preflight,
+            build_info::get_build_info,
             updater::check_for_update,
             updater::get_app_version,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
 
@@ -230,4 +279,16 @@ fn setup_global_shortcuts(app: &tauri::AppHandle) {
     }
 
     log::info!("Global shortcuts registered");
+}
+
+#[cfg(test)]
+mod capability_tests {
+    #[test]
+    fn the_main_webview_has_no_shell_grants() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        for grant in manifest["permissions"].as_array().unwrap() {
+            let id = grant.as_str().or_else(|| grant["identifier"].as_str()).unwrap();
+            assert!(!id.starts_with("shell:"), "unexpected shell grant {id}");
+        }
+    }
 }

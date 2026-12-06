@@ -14,7 +14,7 @@ use crate::types::{
     BranchesResult, ChangesResult, CloneResult, Config, CreateWorktreeResponse, HealthResult,
     LogResult, PrBranchInfo, PruneResult, PullAllResult, PullResult, RecentWorktree,
     RemoveSelectedResult, RemoveWorktreeResponse, RepairResult, Repository,
-    ResumableOperationSummary, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WtError,
+    ResumableOperationSummary, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WorktreeLockResult, WtError,
 };
 use crate::wt;
 
@@ -144,6 +144,16 @@ pub async fn list_repositories(app: tauri::AppHandle) -> Result<Vec<Repository>,
         })?
 }
 
+fn remember_list(repo: &str, rows: Vec<Worktree>) -> Vec<Worktree> {
+    LISTED_PATHS.lock().unwrap_or_else(|e| e.into_inner())
+        .insert(repo.into(), rows.iter().map(|w| w.path.clone()).collect());
+    rows
+}
+
+lazy_static::lazy_static! {
+    static ref LISTED_PATHS: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> = Default::default();
+}
+
 /// List worktrees for a given repository
 ///
 /// Returns detailed information about each worktree including branch, status, and health.
@@ -154,7 +164,10 @@ pub async fn list_worktrees(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<Vec<Worktree>, WtError> {
-    spawn_blocking(move || wt::get_worktrees(&app, &repo_name))
+    spawn_blocking(move || {
+        let rows = wt::get_worktrees(&app, &repo_name)?;
+        Ok(remember_list(&repo_name, rows))
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -172,23 +185,20 @@ pub async fn get_worktree_status(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<Vec<Worktree>, WtError> {
-    spawn_blocking(move || wt::get_worktree_status(&app, &repo_name))
-        .await
-        .map_err(|e| WtError {
-            code: "SPAWN_ERROR".to_string(),
-            message: format!("Failed to spawn background task: {}", e),
-        })?
+    list_worktrees(repo_name, app).await
 }
 
 /// Check if grove CLI is available
 ///
 /// Callable from frontend as: invoke('check_wt_available')
 #[command]
-pub async fn check_wt_available(app: tauri::AppHandle) -> bool {
-    let handle = app.clone();
-    spawn_blocking(move || wt::is_wt_available(&handle))
-        .await
-        .unwrap_or(false)
+pub async fn check_wt_available(app: tauri::AppHandle) -> Result<bool, WtError> {
+    let result = spawn_blocking(move || wt::is_wt_available(&app))
+        .await.map_err(|error| WtError::spawn_error(error.to_string()))?;
+    if let Err(ref error) = result {
+        log::error!("Bundled CLI startup check failed [{}]: {}", error.code, error.message);
+    }
+    result
 }
 
 /// Get grove CLI version
@@ -231,12 +241,29 @@ fn is_cli_editor(editor: &str) -> bool {
     matches!(editor, "vim" | "nvim")
 }
 
+fn launch_application(command: &mut Command) -> Result<(), WtError> {
+    let status = command.status().map_err(|e| WtError::new("OPEN_FAILED", e.to_string()))?;
+    if !status.success() {
+        return Err(WtError::new("OPEN_FAILED", format!("{} exited with {status}", command.get_program().to_string_lossy())));
+    }
+    Ok(())
+}
+
 /// Open a path in the configured code editor
 ///
 /// Validates the path before opening to prevent path traversal attacks.
 /// Callable from frontend as: invoke('open_in_editor', { path, editor, customEditorPath })
 #[command]
-pub fn open_in_editor(
+pub async fn open_in_editor(
+    path: String,
+    editor: Option<String>,
+    custom_editor_path: Option<String>,
+) -> Result<(), WtError> {
+    spawn_blocking(move || open_in_editor_blocking(path, editor, custom_editor_path)).await
+        .map_err(|e| WtError::spawn_error(e.to_string()))?
+}
+
+fn open_in_editor_blocking(
     path: String,
     editor: Option<String>,
     custom_editor_path: Option<String>,
@@ -261,32 +288,13 @@ pub fn open_in_editor(
                 editor_cmd,
                 validated_path.display()
             );
-            Command::new("osascript")
-                .args(["-e", &script])
-                .status()
-                .map_err(|e| {
-                    WtError::new(
-                        "OPEN_FAILED",
-                        format!("Failed to open in {}: {}", editor_cmd, e),
-                    )
-                })?;
-            return Ok(());
+            return launch_application(Command::new("osascript").args(["-e", &script]));
         }
 
         // Handle custom editor path
         if editor_choice == "custom" {
             if let Some(custom_path) = custom_editor_path {
-                Command::new("open")
-                    .args(["-a", &custom_path])
-                    .arg(&validated_path)
-                    .status()
-                    .map_err(|e| {
-                        WtError::new(
-                            "OPEN_FAILED",
-                            format!("Failed to open custom editor: {}", e),
-                        )
-                    })?;
-                return Ok(());
+                return launch_application(Command::new("open").args(["-a", &custom_path]).arg(&validated_path));
             }
         }
 
@@ -303,13 +311,7 @@ pub fn open_in_editor(
             }
         }
 
-        // Fall back to system default
-        Command::new("open")
-            .arg(&validated_path)
-            .status()
-            .map_err(|e| WtError::new("OPEN_FAILED", format!("Failed to open in editor: {}", e)))?;
-
-        Ok(())
+        launch_application(Command::new("open").arg(&validated_path))
     }
 
     #[cfg(target_os = "windows")]
@@ -404,19 +406,19 @@ fn get_terminal_applescript(terminal: &str, path: &std::path::Path) -> String {
 /// Validates the path before opening to prevent path traversal attacks.
 /// Callable from frontend as: invoke('open_in_terminal', { path, terminal })
 #[command]
-pub fn open_in_terminal(path: String, terminal: Option<String>) -> Result<(), WtError> {
+pub async fn open_in_terminal(path: String, terminal: Option<String>) -> Result<(), WtError> {
+    spawn_blocking(move || open_in_terminal_blocking(path, terminal)).await
+        .map_err(|e| WtError::spawn_error(e.to_string()))?
+}
+
+fn open_in_terminal_blocking(path: String, terminal: Option<String>) -> Result<(), WtError> {
     let validated_path = validate_path(&path)?;
     let terminal_choice = terminal.unwrap_or_else(|| "terminal".to_string());
 
     #[cfg(target_os = "macos")]
     {
         let script = get_terminal_applescript(&terminal_choice, &validated_path);
-        Command::new("osascript")
-            .args(["-e", &script])
-            .status()
-            .map_err(|e| WtError::new("OPEN_FAILED", format!("Failed to open terminal: {}", e)))?;
-
-        Ok(())
+        launch_application(Command::new("osascript").args(["-e", &script]))
     }
 
     #[cfg(target_os = "windows")]
@@ -494,7 +496,16 @@ fn get_git_client_app(client: &str) -> &'static str {
 /// Validates the path before opening to prevent path traversal attacks.
 /// Callable from frontend as: invoke('open_in_git_client', { path, gitClient, customGitClientPath })
 #[command]
-pub fn open_in_git_client(
+pub async fn open_in_git_client(
+    path: String,
+    git_client: Option<String>,
+    custom_git_client_path: Option<String>,
+) -> Result<(), WtError> {
+    spawn_blocking(move || open_in_git_client_blocking(path, git_client, custom_git_client_path)).await
+        .map_err(|e| WtError::spawn_error(e.to_string()))?
+}
+
+fn open_in_git_client_blocking(
     path: String,
     git_client: Option<String>,
     custom_git_client_path: Option<String>,
@@ -514,17 +525,7 @@ pub fn open_in_git_client(
         // Handle custom Git client path
         if client_choice == "custom" {
             if let Some(custom_path) = custom_git_client_path {
-                Command::new("open")
-                    .args(["-a", &custom_path])
-                    .arg(&validated_path)
-                    .status()
-                    .map_err(|e| {
-                        WtError::new(
-                            "OPEN_FAILED",
-                            format!("Failed to open custom Git client: {}", e),
-                        )
-                    })?;
-                return Ok(());
+                return launch_application(Command::new("open").args(["-a", &custom_path]).arg(&validated_path));
             } else {
                 return Err(WtError::new(
                     "NO_CUSTOM_PATH",
@@ -700,9 +701,7 @@ pub async fn get_config(
 ) -> Result<Config, WtError> {
     let handle = app.clone();
     spawn_blocking(move || {
-        let mut config = wt::get_config(&handle)?;
-        config_files::apply_all_config_layers(&mut config, repo_name.as_deref())?;
-        Ok(config)
+        wt::get_config_for_repo(&handle, repo_name.as_deref())
     })
     .await
     .map_err(|e| WtError {
@@ -735,6 +734,7 @@ pub async fn create_worktree(
     }
 
     spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
         wt::create_worktree(
             &app,
             &repo,
@@ -763,10 +763,12 @@ pub async fn remove_worktree(
     delete_branch: bool,
     drop_db: bool,
     skip_backup: bool,
+    keep_ignored: Option<bool>,
     force: bool,
     app: tauri::AppHandle,
 ) -> Result<RemoveWorktreeResponse, WtError> {
     spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
         wt::remove_worktree(
             &app,
             &repo,
@@ -774,6 +776,7 @@ pub async fn remove_worktree(
             delete_branch,
             drop_db,
             skip_backup,
+            keep_ignored.unwrap_or(false),
             force,
         )
     })
@@ -795,7 +798,10 @@ pub async fn pull_worktree(
     branch: String,
     app: tauri::AppHandle,
 ) -> Result<PullResult, WtError> {
-    spawn_blocking(move || wt::pull_worktree(&app, &repo, &branch))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::pull_worktree(&app, &repo, &branch)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -814,7 +820,32 @@ pub async fn sync_worktree(
     branch: String,
     app: tauri::AppHandle,
 ) -> Result<SyncResult, WtError> {
-    spawn_blocking(move || wt::sync_worktree(&app, &repo, &branch))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::sync_worktree(&app, &repo, &branch)
+    })
+        .await
+        .map_err(|e| WtError {
+            code: "SPAWN_ERROR".to_string(),
+            message: format!("Failed to spawn background task: {}", e),
+        })?
+}
+
+/// Lock or unlock a worktree (`grove lock` / `grove unlock`)
+///
+/// A locked worktree cannot be removed by grove (with any flags) until it is unlocked.
+/// Callable from frontend as: invoke('set_worktree_lock', { repo, branch, locked, reason })
+#[command]
+pub async fn set_worktree_lock(
+    repo: String,
+    branch: String,
+    locked: bool,
+    reason: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<WorktreeLockResult, WtError> {
+    spawn_blocking(move || {
+        wt::set_worktree_lock(&app, &repo, &branch, locked, reason.as_deref().unwrap_or(""))
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -926,7 +957,10 @@ pub async fn switch_service_worktree(
     worktree: String,
     app: tauri::AppHandle,
 ) -> Result<(), WtError> {
-    spawn_blocking(move || wt::switch_service_worktree(&app, &app_name, &worktree))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::switch_service_worktree(&app, &app_name, &worktree)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -979,18 +1013,14 @@ pub async fn get_uncommitted_files(
 /// Emits `operation_progress` events for real-time feedback.
 /// Runs on a background thread to keep the UI responsive.
 /// Callable from frontend as: invoke('prune_repo', { repoName, force })
-#[command]
+#[command(rename_all = "camelCase")]
 pub async fn prune_repo(
-    repo_name: String,
-    force: bool,
-    app: tauri::AppHandle,
+    _repo_name: String,
+    _force: bool,
+    _operation_id: String,
+    _app: tauri::AppHandle,
 ) -> Result<PruneResult, WtError> {
-    spawn_blocking(move || wt::prune_with_progress(&repo_name, force, &app))
-        .await
-        .map_err(|e| WtError {
-            code: "SPAWN_ERROR".to_string(),
-            message: format!("Failed to spawn background task: {}", e),
-        })?
+    Err(WtError::new("PREVIEW_REQUIRED", "Preview the exact branch cleanup plan before running it"))
 }
 
 /// Pull all worktrees in a repository
@@ -999,12 +1029,14 @@ pub async fn prune_repo(
 /// `operation_progress` events for each worktree for real-time feedback.
 /// Runs on a background thread to keep the UI responsive.
 /// Callable from frontend as: invoke('pull_all_worktrees', { repoName })
-#[command]
+#[command(rename_all = "camelCase")]
 pub async fn pull_all_worktrees(
     repo_name: String,
+    expected_targets: Option<Vec<(String, String)>>,
+    operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<PullAllResult, WtError> {
-    spawn_blocking(move || wt::pull_all_with_progress(&repo_name, &app))
+    spawn_blocking(move || wt::pull_all_with_progress_identified(&repo_name, &app, &operation_id, expected_targets.as_deref()))
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1018,13 +1050,15 @@ pub async fn pull_all_worktrees(
 /// `operation_progress` events for each worktree for real-time feedback.
 /// Used to retry failed items from a previous pull-all operation.
 /// Callable from frontend as: invoke('pull_selected_worktrees', { repoName, branches })
-#[command]
+#[command(rename_all = "camelCase")]
 pub async fn pull_selected_worktrees(
     repo_name: String,
     branches: Vec<String>,
+    paths: Vec<String>,
+    operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<PullAllResult, WtError> {
-    spawn_blocking(move || wt::pull_selected_with_progress(&repo_name, branches, &app))
+    spawn_blocking(move || wt::pull_selected_with_progress_identified(&repo_name, branches, paths, &app, &operation_id))
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1035,7 +1069,7 @@ pub async fn pull_selected_worktrees(
 /// Remove several worktrees in one batch operation.
 ///
 /// Emits `operation_progress` events (operation `"remove_all"`) per worktree.
-/// Options apply uniformly to every selected worktree; force is always on.
+/// Options apply uniformly; current-site and protected-branch safeguards remain enabled.
 /// Callable from frontend as: invoke('remove_selected_worktrees', { repoName, branches, deleteBranch, dropDb, skipBackup })
 #[command(rename_all = "camelCase")]
 pub async fn remove_selected_worktrees(
@@ -1044,10 +1078,12 @@ pub async fn remove_selected_worktrees(
     delete_branch: bool,
     drop_db: bool,
     skip_backup: bool,
+    keep_ignored: Option<bool>,
+    operation_id: String,
     app: tauri::AppHandle,
 ) -> Result<RemoveSelectedResult, WtError> {
     spawn_blocking(move || {
-        wt::remove_selected_with_progress(&app, &repo_name, branches, delete_branch, drop_db, skip_backup)
+        wt::remove_selected_with_progress_identified(&app, &repo_name, branches, delete_branch, drop_db, skip_backup, keep_ignored.unwrap_or(false), &operation_id)
     })
     .await
     .map_err(|e| WtError {
@@ -1061,9 +1097,9 @@ pub async fn remove_selected_worktrees(
 /// Sets the global cancellation flag, which will be checked by operations
 /// like pull-all and prune between individual items.
 /// Callable from frontend as: invoke('cancel_operation')
-#[command]
-pub fn cancel_operation() {
-    wt::request_cancel();
+#[command(rename_all = "camelCase")]
+pub fn cancel_operation(operation_id: String) {
+    wt::request_cancel_by_id(&operation_id);
 }
 
 // ============================================================================
@@ -1150,6 +1186,7 @@ pub async fn clone_repository(
     app: tauri::AppHandle,
 ) -> Result<CloneResult, WtError> {
     spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
         wt::clone_repository(
             &app,
             &url,
@@ -1173,7 +1210,10 @@ pub async fn repair_repository(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<RepairResult, WtError> {
-    spawn_blocking(move || wt::repair_repository(&app, &repo_name))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::repair_repository(&app, &repo_name)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1190,7 +1230,10 @@ pub async fn unlock_repository(
     repo_name: String,
     app: tauri::AppHandle,
 ) -> Result<UnlockResult, WtError> {
-    spawn_blocking(move || wt::unlock_repository(&app, &repo_name))
+    spawn_blocking(move || {
+        let _guard = wt::CancellationToken::single()?;
+        wt::unlock_repository(&app, &repo_name)
+    })
         .await
         .map_err(|e| WtError {
             code: "SPAWN_ERROR".to_string(),
@@ -1307,6 +1350,20 @@ pub fn derive_repo_name(url: String) -> Option<String> {
     wt::derive_repo_name_from_url(&url)
 }
 
+/// Run `gh` by name so the OS search skips a candidate it cannot launch
+/// (no permission, broken shim) and tries the next directory.
+fn gh_command(dirs: impl Iterator<Item = PathBuf>) -> Result<Command, WtError> {
+    let dirs: Vec<PathBuf> = dirs.filter(|dir| dir.is_absolute()).collect();
+    if !dirs.iter().any(|dir| dir.join("gh").is_file()) {
+        return Err(WtError::new("GH_NOT_FOUND", "The GitHub CLI (gh) is not installed. Install it with: brew install gh"));
+    }
+    let path = std::env::join_paths(dirs)
+        .map_err(|e| WtError::new("GH_NOT_FOUND", format!("Invalid PATH for the GitHub CLI: {}", e)))?;
+    let mut cmd = Command::new("gh");
+    cmd.env("PATH", path);
+    Ok(cmd)
+}
+
 /// Fetch PR branch name and title from GitHub using the `gh` CLI
 ///
 /// Executes `gh pr view <number> --json headRefName,title` in the context
@@ -1332,26 +1389,13 @@ pub async fn fetch_pr_branch(
         .map(|w| w.path.clone())
         .ok_or_else(|| WtError::new("NO_WORKTREES", "Repository has no worktrees".to_string()))?;
 
-    let output = Command::new("gh")
-        .args([
-            "pr",
-            "view",
-            &pr_number.to_string(),
-            "--json",
-            "headRefName,title",
-        ])
-        .current_dir(&repo_path)
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                WtError::new(
-                    "GH_NOT_FOUND",
-                    "GitHub CLI (gh) is not installed or not on PATH. Install it from https://cli.github.com".to_string(),
-                )
-            } else {
-                WtError::new("GH_FAILED", format!("Failed to execute gh: {}", e))
-            }
-        })?;
+    let output = spawn_blocking(move || {
+        let env_path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::env::split_paths(&env_path).chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+        let mut cmd = gh_command(dirs)?;
+        cmd.args(["pr", "view", &pr_number.to_string(), "--json", "headRefName,title"]).current_dir(repo_path);
+        crate::process_runner::run(cmd, std::time::Duration::from_secs(30), 1024 * 1024)
+    }).await.map_err(|e| WtError::spawn_error(e.to_string()))??;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1374,17 +1418,26 @@ pub async fn fetch_pr_branch(
 // File System Watching
 // ============================================================================
 
+fn watch_paths(known: Option<Vec<String>>, requested: Option<&[String]>, list: impl FnOnce() -> Result<Vec<String>, WtError>) -> Result<Vec<String>, WtError> {
+    if let Some(known) = known {
+        if requested.is_none_or(|paths| paths == known) { return Ok(known); }
+    }
+    list()
+}
+
 /// Start watching a repository's worktrees for changes.
 ///
 /// Watches git directories for changes and emits `worktree_changed` events.
 /// Callable from frontend as: invoke('start_watching', { repoName })
 #[command]
-pub async fn start_watching(repo_name: String, app: tauri::AppHandle) -> Result<(), WtError> {
-    // Get worktree paths for this repo
-    let worktrees = wt::get_worktrees(&app, &repo_name)?;
-    let paths: Vec<String> = worktrees.iter().map(|w| w.path.clone()).collect();
-
-    crate::watcher::start_watching(&repo_name, paths, app)
+pub async fn start_watching(repo_name: String, paths: Option<Vec<String>>, app: tauri::AppHandle) -> Result<(), WtError> {
+    spawn_blocking(move || {
+        let known = LISTED_PATHS.lock().unwrap_or_else(|e| e.into_inner()).get(&repo_name).cloned();
+        let paths = watch_paths(known, paths.as_deref(), || {
+            Ok(wt::get_worktrees(&app, &repo_name)?.into_iter().map(|w| w.path).collect())
+        })?;
+        crate::watcher::start_watching(&repo_name, paths, app)
+    }).await.map_err(|e| WtError::spawn_error(e.to_string()))?
 }
 
 /// Stop watching a repository.
@@ -1524,8 +1577,7 @@ pub async fn read_hook(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::read_hook(&path, herd_root.as_deref())
+        hooks_fs::read_hook(&path, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1543,8 +1595,7 @@ pub async fn write_hook(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::write_hook(&path, &content, herd_root.as_deref())
+        hooks_fs::write_hook(&path, &content, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1566,7 +1617,6 @@ pub async fn create_hook(
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
         let hooks_dir = config.hooks_dir;
-        let herd_root = config.herd_root;
         hooks_fs::create_hook(
             hooks_dir.as_deref(),
             event,
@@ -1574,7 +1624,6 @@ pub async fn create_hook(
             repo_name.as_deref(),
             &file_name,
             &content,
-            herd_root.as_deref(),
         )
     })
     .await
@@ -1589,8 +1638,7 @@ pub async fn delete_hook(path: String, app: tauri::AppHandle) -> Result<(), WtEr
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::delete_hook(&path, herd_root.as_deref())
+        hooks_fs::delete_hook(&path, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1608,8 +1656,7 @@ pub async fn rename_hook(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::rename_hook(&path, &new_file_name, herd_root.as_deref())
+        hooks_fs::rename_hook(&path, &new_file_name, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1627,8 +1674,7 @@ pub async fn set_hook_executable(
     let handle = app.clone();
     spawn_blocking(move || {
         let config = wt::get_config(&handle)?;
-        let herd_root = config.herd_root;
-        hooks_fs::set_hook_executable(&path, executable, herd_root.as_deref())
+        hooks_fs::set_hook_executable(&path, executable, config.hooks_dir.as_deref())
     })
     .await
     .map_err(|e| WtError::spawn_error(e.to_string()))?
@@ -1798,36 +1844,36 @@ pub async fn get_diff_stats(
     let path = validate_path(&worktree_path)?;
 
     spawn_blocking(move || {
-        let base = base_branch.as_deref().unwrap_or("origin/main");
+        let sidecar_output = Command::new("git")
+            .args(["rev-parse", "--git-path", "grove-base"])
+            .current_dir(&path)
+            .output()
+            .map_err(|e| WtError::new("COMMAND_FAILED", format!("Failed to locate worktree base: {}", e)))?;
+        if !sidecar_output.status.success() {
+            return Err(WtError::new("COMMAND_FAILED", "Could not resolve the worktree's base metadata"));
+        }
+        let sidecar = path.join(String::from_utf8_lossy(&sidecar_output.stdout).trim());
+        let recorded_base = match std::fs::read_to_string(sidecar) {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(WtError::new("IO_ERROR", format!("Could not read the worktree base: {}", error))),
+        };
+        let base = recorded_base.as_deref().map(str::trim).filter(|value| !value.is_empty())
+            .or(base_branch.as_deref()).unwrap_or("origin/main");
 
         // Get the merge base
         let merge_base_output = Command::new("git")
-            .args(["merge-base", "HEAD", base])
+            .args(["merge-base", "--", "HEAD", base])
             .current_dir(&path)
             .output()
             .map_err(|e| WtError::new("COMMAND_FAILED", format!("Failed to find merge base: {}", e)))?;
 
-        let merge_base = if merge_base_output.status.success() {
-            String::from_utf8_lossy(&merge_base_output.stdout).trim().to_string()
-        } else {
-            // If merge-base fails (e.g., no common ancestor), return empty stats
-            return Ok(crate::types::DiffStats {
-                files_changed: 0,
-                lines_added: 0,
-                lines_removed: 0,
-                display: "No changes".to_string(),
-                file_list: vec![],
-            });
-        };
-
+        if !merge_base_output.status.success() {
+            return Err(WtError::new("COMPARISON_UNAVAILABLE", "Could not compare HEAD with the worktree base; merge status and changes are unknown"));
+        }
+        let merge_base = String::from_utf8_lossy(&merge_base_output.stdout).trim().to_string();
         if merge_base.is_empty() {
-            return Ok(crate::types::DiffStats {
-                files_changed: 0,
-                lines_added: 0,
-                lines_removed: 0,
-                display: "No changes".to_string(),
-                file_list: vec![],
-            });
+            return Err(WtError::new("COMPARISON_UNAVAILABLE", "Git returned no merge base; changes are unknown"));
         }
 
         // Get numstat for accurate line counts
@@ -1836,6 +1882,10 @@ pub async fn get_diff_stats(
             .current_dir(&path)
             .output()
             .map_err(|e| WtError::new("COMMAND_FAILED", format!("Failed to get diff stats: {}", e)))?;
+
+        if !numstat_output.status.success() {
+            return Err(WtError::new("COMPARISON_UNAVAILABLE", "Git could not calculate changes; the diff is unknown"));
+        }
 
         let numstat_str = String::from_utf8_lossy(&numstat_output.stdout);
         let mut files_changed: u32 = 0;
@@ -1933,6 +1983,16 @@ pub async fn get_remote_branches(
 // Repository Registration
 // ============================================================================
 
+fn registration_path(path: &str) -> Result<PathBuf, WtError> {
+    let validated = validate_path(path)?;
+
+    if !validated.is_dir() {
+        return Err(WtError::new("INVALID_REPO", "Choose a Git repository directory"));
+    }
+
+    Ok(validated)
+}
+
 /// Register an existing git repository by path.
 ///
 /// Validates the path is a git repository, then calls `wt register`.
@@ -1942,16 +2002,7 @@ pub async fn register_repository(
     path: String,
     app: tauri::AppHandle,
 ) -> Result<(), WtError> {
-    let validated = validate_path(&path)?;
-
-    // Check that it's a git repository
-    let git_dir = validated.join(".git");
-    if !git_dir.exists() {
-        return Err(WtError::new(
-            "INVALID_REPO",
-            "The dropped folder is not a git repository (no .git directory found)",
-        ));
-    }
+    let validated = registration_path(&path)?;
 
     spawn_blocking(move || wt::register_repo(&app, &validated))
         .await
@@ -1965,8 +2016,8 @@ pub async fn register_repository(
 /// Call this after worktree changes (add/remove/pull) to update the menu.
 /// Callable from frontend as: invoke('refresh_tray_menu')
 #[command]
-pub fn refresh_tray_menu(app: tauri::AppHandle) {
-    crate::tray::refresh_tray_menu(&app);
+pub async fn refresh_tray_menu(app: tauri::AppHandle) -> Result<(), WtError> {
+    crate::tray::refresh_tray_menu(&app).await.map_err(|e| WtError::new("TRAY_ERROR", e.to_string()))
 }
 
 // ============================================================================
@@ -1974,6 +2025,24 @@ pub fn refresh_tray_menu(app: tauri::AppHandle) {
 // ============================================================================
 
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+
+struct WorktreeMenu {
+    id: String,
+    repo: String,
+    branch: String,
+    path: Option<String>,
+    /// The path as the card shows it: copying needs no validation or symlink resolution.
+    copy_path: String,
+    url: Option<String>,
+}
+
+lazy_static::lazy_static! {
+    static ref WORKTREE_MENU: std::sync::Mutex<Option<WorktreeMenu>> = Default::default();
+}
+
+fn take_worktree_menu(slot: &mut Option<WorktreeMenu>, id: &str) -> Option<WorktreeMenu> {
+    if slot.as_ref().is_some_and(|menu| menu.id == id) { slot.take() } else { None }
+}
 
 /// Show a native context menu for a worktree card.
 ///
@@ -1992,100 +2061,98 @@ pub async fn show_worktree_context_menu(
         message: "Main window not found".to_string(),
     })?;
 
-    let menu = build_worktree_context_menu(&app, &repo_name, &branch, &path, url.as_deref())
-        .map_err(|e| WtError {
-            code: "MENU_ERROR".to_string(),
-            message: format!("Failed to build context menu: {}", e),
-        })?;
-
-    let app_handle = app.clone();
-    let repo = repo_name.clone();
-    let br = branch.clone();
-    let p = path.clone();
-    let u = url.clone();
+    // A missing checkout or unusable URL still gets Pull, Delete and the Copy actions; only their own actions need them.
+    let copy_path = path;
+    let path = validate_path(&copy_path).ok().map(|p| p.to_string_lossy().into_owned());
+    let url = url.filter(|url| validate_url(url).is_ok());
+    let id = uuid::Uuid::new_v4().to_string();
+    let menu = build_worktree_context_menu(&app, &id, path.is_some(), url.as_deref()).map_err(|e| WtError::new("MENU_ERROR", e.to_string()))?;
+    *WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(WorktreeMenu { id, repo: repo_name, branch, path, copy_path, url });
 
     webview_window.popup_menu(&menu).map_err(|e| WtError {
         code: "MENU_ERROR".to_string(),
         message: format!("Failed to show context menu: {}", e),
     })?;
 
-    // Handle menu events via the app-level menu event handler
-    app_handle.on_menu_event(move |app, event| {
-        let id = event.id.0.as_str();
-        match id {
-            "ctx_open_editor" => {
-                let _ = std::process::Command::new("open")
-                    .args(["-a", "Visual Studio Code", &p])
-                    .spawn();
-            }
-            "ctx_open_terminal" => {
-                let _ = std::process::Command::new("open")
-                    .args(["-a", "Terminal", &p])
-                    .spawn();
-            }
-            "ctx_open_browser" => {
-                if let Some(ref url) = u {
-                    let _ = std::process::Command::new("open").arg(url).spawn();
-                }
-            }
-            "ctx_copy_path" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "copy_path",
-                    "value": &p,
-                }));
-            }
-            "ctx_copy_branch" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "copy_branch",
-                    "value": &br,
-                }));
-            }
-            "ctx_copy_url" => {
-                if let Some(ref url) = u {
-                    let _ = app.emit("context_menu_action", serde_json::json!({
-                        "action": "copy_url",
-                        "value": url,
-                    }));
-                }
-            }
-            "ctx_pull" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "pull",
-                    "repo": &repo,
-                    "branch": &br,
-                }));
-            }
-            "ctx_delete" => {
-                let _ = app.emit("context_menu_action", serde_json::json!({
-                    "action": "delete",
-                    "repo": &repo,
-                    "branch": &br,
-                }));
-            }
-            _ => {}
-        }
-    });
-
     Ok(())
+}
+
+pub(crate) fn handle_worktree_menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
+    let Some((menu_id, action)) = event.id.0.split_once(':') else { return };
+    let Some(WorktreeMenu { repo, branch: br, path: p, copy_path, url: u, .. }) =
+        take_worktree_menu(&mut WORKTREE_MENU.lock().unwrap_or_else(|e| e.into_inner()), menu_id) else { return };
+    match action {
+        "ctx_open_editor" => if let Some(p) = &p {
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Visual Studio Code", p])
+                .spawn();
+        }
+        "ctx_open_terminal" => if let Some(p) = &p {
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Terminal", p])
+                .spawn();
+        }
+        "ctx_open_browser" => {
+            if let Some(ref url) = u {
+                let _ = std::process::Command::new("open").arg(url).spawn();
+            }
+        }
+        "ctx_copy_path" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "copy_path",
+                "value": &copy_path,
+            }));
+        }
+        "ctx_copy_branch" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "copy_branch",
+                "value": &br,
+            }));
+        }
+        "ctx_copy_url" => {
+            if let Some(ref url) = u {
+                let _ = app.emit("context_menu_action", serde_json::json!({
+                    "action": "copy_url",
+                    "value": url,
+                }));
+            }
+        }
+        "ctx_pull" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "pull",
+                "repo": &repo,
+                "branch": &br,
+            }));
+        }
+        "ctx_delete" => {
+            let _ = app.emit("context_menu_action", serde_json::json!({
+                "action": "delete",
+                "repo": &repo,
+                "branch": &br,
+            }));
+        }
+        _ => {}
+    }
 }
 
 /// Build a native context menu for a worktree card.
 fn build_worktree_context_menu(
     app: &tauri::AppHandle,
-    _repo_name: &str,
-    _branch: &str,
-    _path: &str,
+    menu_id: &str,
+    has_path: bool,
     url: Option<&str>,
 ) -> Result<Menu<tauri::Wry>, Box<dyn std::error::Error>> {
     let mut builder = MenuBuilder::new(app);
 
     // Open actions
-    let open_editor = MenuItemBuilder::with_id("ctx_open_editor", "Open in Editor").build(app)?;
-    let open_terminal = MenuItemBuilder::with_id("ctx_open_terminal", "Open in Terminal").build(app)?;
-    builder = builder.item(&open_editor).item(&open_terminal);
+    if has_path {
+        let open_editor = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_editor"), "Open in Editor").build(app)?;
+        let open_terminal = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_terminal"), "Open in Terminal").build(app)?;
+        builder = builder.item(&open_editor).item(&open_terminal);
+    }
 
     if url.is_some() {
-        let open_browser = MenuItemBuilder::with_id("ctx_open_browser", "Open in Browser").build(app)?;
+        let open_browser = MenuItemBuilder::with_id(format!("{menu_id}:ctx_open_browser"), "Open in Browser").build(app)?;
         builder = builder.item(&open_browser);
     }
 
@@ -2094,12 +2161,13 @@ fn build_worktree_context_menu(
     builder = builder.item(&sep1);
 
     // Copy actions
-    let copy_path = MenuItemBuilder::with_id("ctx_copy_path", "Copy Path").build(app)?;
-    let copy_branch = MenuItemBuilder::with_id("ctx_copy_branch", "Copy Branch Name").build(app)?;
-    builder = builder.item(&copy_path).item(&copy_branch);
+    let copy_path = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_path"), "Copy Path").build(app)?;
+    builder = builder.item(&copy_path);
+    let copy_branch = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_branch"), "Copy Branch Name").build(app)?;
+    builder = builder.item(&copy_branch);
 
     if url.is_some() {
-        let copy_url = MenuItemBuilder::with_id("ctx_copy_url", "Copy URL").build(app)?;
+        let copy_url = MenuItemBuilder::with_id(format!("{menu_id}:ctx_copy_url"), "Copy URL").build(app)?;
         builder = builder.item(&copy_url);
     }
 
@@ -2108,8 +2176,8 @@ fn build_worktree_context_menu(
     builder = builder.item(&sep2);
 
     // Worktree actions
-    let pull = MenuItemBuilder::with_id("ctx_pull", "Pull").build(app)?;
-    let delete = MenuItemBuilder::with_id("ctx_delete", "Delete\u{2026}").build(app)?;
+    let pull = MenuItemBuilder::with_id(format!("{menu_id}:ctx_pull"), "Pull").build(app)?;
+    let delete = MenuItemBuilder::with_id(format!("{menu_id}:ctx_delete"), "Delete\u{2026}").build(app)?;
     builder = builder.item(&pull).item(&delete);
 
     Ok(builder.build()?)
@@ -2117,12 +2185,104 @@ fn build_worktree_context_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_listing_supplies_watcher_paths() {
+        let repo = "status-list-watcher-fixture";
+        let row: Worktree = serde_json::from_value(serde_json::json!({"branch":"main","path":"/fixture/main","sha":"abcd","dirty":false})).unwrap();
+        remember_list(repo, vec![row]);
+        let known = LISTED_PATHS.lock().unwrap().remove(repo);
+        assert_eq!(watch_paths(known, None, || Err(WtError::new("DUPLICATE_LS", "Repeated query"))).unwrap(), vec!["/fixture/main"]);
+    }
+
+    #[test]
+    fn launchers_relay_nonzero_exit_status() {
+        let err = launch_application(&mut Command::new("/usr/bin/false")).unwrap_err();
+        assert_eq!(err.code, "OPEN_FAILED");
+        assert!(launch_application(&mut Command::new("/usr/bin/true")).is_ok());
+    }
+
+    #[test]
+    fn popup_actions_only_consume_the_current_menu_once() {
+        let mut slot = Some(WorktreeMenu { id: "current".into(), repo: "repo".into(), branch:"topic".into(), path:Some("/fixture/topic".into()), copy_path:"/fixture/topic".into(), url:None });
+        assert!(take_worktree_menu(&mut slot, "old").is_none());
+        assert_eq!(take_worktree_menu(&mut slot, "current").unwrap().branch, "topic");
+        assert!(take_worktree_menu(&mut slot, "current").is_none());
+    }
+
+    #[test]
+    fn watcher_reuses_the_confirmed_listing() {
+        let known = vec!["/fixture/one".to_string()];
+        let confirmed = Some(known.as_slice());
+        assert_eq!(watch_paths(Some(known.clone()), confirmed, || Err(WtError::new("DUPLICATE_LS", "Unexpected query"))).unwrap(), known);
+        assert_eq!(watch_paths(None, Some(&["/unverified".into()]), || Ok(known.clone())).unwrap(), known);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pr_lookup_skips_a_gh_it_cannot_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let (broken, working) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(broken.path().join("gh"), "#!/nonexistent/interpreter\n").unwrap();
+        std::fs::set_permissions(broken.path().join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(working.path().join("gh"), "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(working.path().join("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = [broken.path().into(), "relative".into(), working.path().into()];
+        let output = gh_command(dirs.into_iter()).unwrap().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+        assert_eq!(gh_command([broken.path().join("empty")].into_iter()).unwrap_err().code, "GH_NOT_FOUND");
+    }
+
+    #[test]
+    fn registration_accepts_bare_repository_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Command::new("git").args(["init", "--bare", "--quiet"]).arg(dir.path()).status().unwrap().success());
+        assert_eq!(registration_path(dir.path().to_str().unwrap()).unwrap(), dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn tray_refresh_dispatches_sidecar_work_off_the_event_thread() {
+        fn needs_future<F: std::future::Future>(_: fn(tauri::AppHandle) -> F) {}
+        needs_future(super::refresh_tray_menu);
+        fn needs_worker(_: fn(&tauri::AppHandle) -> tauri::async_runtime::JoinHandle<()>) {}
+        needs_worker(crate::tray::refresh_tray_menu);
+    }
+
     use super::*;
 
     #[test]
-    fn test_check_wt_available_does_not_panic() {
-        // Just ensure the function doesn't panic
-        // Requires AppHandle - tested via integration tests
+    fn diff_stats_use_each_worktrees_recorded_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let sibling = temp.path().join("sibling");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = Command::new("git").current_dir(dir).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Grove Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        git(&repo, &["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"]);
+        git(&repo, &["checkout", "-b", "topic"]);
+        std::fs::write(repo.join("change.txt"), "change\n").unwrap();
+        git(&repo, &["add", "change.txt"]);
+        git(&repo, &["-c", "commit.gpgsign=false", "commit", "-m", "topic"]);
+        git(&repo, &["worktree", "add", "-b", "sibling", sibling.to_str().unwrap()]);
+        for (path, base) in [(&repo, "topic"), (&sibling, "main")] {
+            let relative = git(path, &["rev-parse", "--git-path", "grove-base"]);
+            let base_path = path.join(relative);
+            std::fs::write(base_path, base).unwrap();
+        }
+        let topic_stats = tauri::async_runtime::block_on(get_diff_stats(repo.to_str().unwrap().into(), Some("main".into()))).unwrap();
+        let sibling_stats = tauri::async_runtime::block_on(get_diff_stats(sibling.to_str().unwrap().into(), Some("main".into()))).unwrap();
+        assert_eq!(topic_stats.files_changed, 0);
+        assert_eq!(sibling_stats.files_changed, 1);
+        let relative = git(&repo, &["rev-parse", "--git-path", "grove-base"]);
+        std::fs::write(repo.join(relative), "missing-ref").unwrap();
+        let unknown = tauri::async_runtime::block_on(get_diff_stats(repo.to_str().unwrap().into(), None)).unwrap_err();
+        assert_eq!(unknown.code, "COMPARISON_UNAVAILABLE");
     }
 
     #[test]

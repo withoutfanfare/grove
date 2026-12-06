@@ -6,6 +6,147 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 6 December 2026
+
+### Added
+
+- The batch delete dialog can deselect worktrees it will skip, one at a time or all at once. They are also unticked in the main list.
+- Removing a worktree with ignored files can offer a checked archive of those files first.
+
+### Changed
+
+- Batch delete removes the worktrees that are ready without waiting for every check to finish. Blocked worktrees stay selected.
+- Updates the bundled grove command-line tool, which now publishes only recovery archives it has checked.
+
+### Fixed
+
+- Pull All and Pull selected could update a folder you never confirmed, because they matched worktrees by branch name only. Each pull, including a resumed one, now goes to the confirmed folder and is refused if the branch has moved.
+- The Help page's database example dropped a worktree's database on every removal. It now drops it only when "Drop associated database" is chosen, after the worktree is gone, and uses each worktree's own database name.
+- Switching a hook on or off could change the file a link pointed to rather than the hook. Creating a hook in a linked event folder is now refused.
+- A removal preview that stalls now stops after a minute.
+- Fixes to refreshing, pulls, the delete dialogs, the health report and the PR lookup. The lookup now says when `gh` is not installed.
+- A locked worktree with no branch shows the safely quoted `git worktree unlock` command to unlock it.
+
+## [0.5.0] - 30 November 2026
+
+### Added
+
+- Lock Worktree and Unlock Worktree in a worktree card's menu. Unlocking asks for confirmation.
+- A Locked badge on locked worktrees, with the reason shown on hover. Delete is disabled for a locked worktree, and locked worktrees cannot be ticked for batch delete.
+
+### Changed
+
+- The Mismatch badge now means the branch has been switched since the folder was made. A short custom folder name is no longer a mismatch.
+
+### Fixed
+
+- The Help page and the starter hook template now list the real hook variables (`GROVE_REPO`, `GROVE_BRANCH`, `GROVE_PATH` and so on) instead of the old `WT_*` names, and describe the real hook and config locations.
+
+## [0.4.11] - 10 November 2026
+
+### Fixed
+
+- Deleting a worktree could hang until it timed out when the command had finished but a background process it started was still running. Grove now waits a moment for the last output and carries on.
+- The worktree list no longer refreshes part-way through deleting several worktrees, which could make the next deletion fail.
+- The message after deleting several worktrees now also says how many were not started.
+
+## [0.4.10] - 10 November 2026
+
+### Fixed
+
+- Activity receipts could still keep part of a password or token when a quoted value contained a backslash before a quote and ran over a line break, or was followed by a second credential. These are now hidden in full.
+- A stray quote after a credential could hide the lines that followed it in a receipt.
+- Updates the bundled grove command-line tool to the latest develop build: removal is allowed when a worktree's database is unknown unless a drop is requested, a worktree with no commits can be cleared, and status and removal checks no longer take optional Git locks.
+
+## [0.4.9] - 10 November 2026
+
+### Fixed
+
+- Activity receipts could keep part of a password or token when extra text followed a closing quote, when a single-quoted value ended in a backslash, or when a quoted value ran over a line break. The whole value is now hidden.
+- The worktree list could stay on its loading placeholders after its data had arrived, while another repository was still loading.
+- Updates the bundled grove command-line tool with fixes to removal previews, pruning, status time limits, database drops and confirmed removals that were wrongly refused.
+
+## [0.4.8] - 9 November 2026
+
+### Fixed
+
+- Worktrees with files offloaded to iCloud no longer fail the delete safety check or stall the worktree list. Grove now compares file size and modified time, so it does not download every file to check for changes.
+- A worktree whose status cannot be read is shown as not clean, with "status unknown", instead of appearing clean.
+
+## [0.4.7] - 9 November 2026
+
+### Fixed
+
+- The worktree list still hung on a worktree offloaded to iCloud, because the fallback status checks had no time limit. They now do, and a worktree that has already timed out is not checked again.
+
+### Changed
+
+- Grove is now released under the MIT licence.
+
+## [0.4.6] - 9 November 2026
+
+### Fixed
+
+- A worktree whose files are offloaded to iCloud no longer hangs the worktree list: its status check gives up after 10 seconds and shows as unknown.
+- The activity log fully hides quoted passwords that contain an escaped quote.
+- Switching repository while the previous one is still loading no longer hides the loading state of the new one.
+- Read-only Git commands such as `git status` no longer trigger a rebuild of the app's build information.
+
+## [0.4.5] - 8 November 2026
+
+### Fixed
+
+- Delete worktrees: the safety check no longer refuses worktrees whose database cannot be identified (such as Codex and t3 worktrees) unless you ask to drop the database.
+
+## [0.4.4] - 8 November 2026
+
+### Fixed
+
+- Delete merged branches: a slow plan from an earlier opening no longer replaces the current list or interrupts a deletion in progress.
+- Delete worktree: a safety check from an earlier opening can no longer mark the newly opened worktree as removed.
+- The worktree list no longer stays stuck on loading placeholders after a batch delete.
+- The activity log fully hides quoted passwords containing spaces and quoted keys such as `"password":"…"`.
+- Pull all rejects detached worktrees straight away instead of re-listing the repository for each one.
+- Build information now records the correct app revision after commits on any branch or worktree, and the bundled CLI is verified as the exact copy shipped.
+
+## [0.4.3] - 3 November 2026
+
+### Fixed
+
+- Bundled CLI 4.2.1 permits Pull and Sync without a database. Explicit shared database settings are preserved; hooks are skipped when the database is unknown.
+- Detached worktrees retain distinct path-based progress identities, avoiding blank failures and incomplete batch progress. Pull reports that a checked-out branch is required.
+
+## [0.4.2] - 3 November 2026
+
+### Fixed
+
+- Packaged CLI diagnostics return a failing exit status when startup fails on macOS. The release check verifies both the working bundle and a temporary copy missing its CLI, including refusal to use a separate CLI from PATH.
+- The 0.4.1 candidate was not installed after this failure was caught during package acceptance; 0.4.2 includes the bundled CLI startup fix.
+
+## [0.4.1] - 3 November 2026
+
+### Fixed
+
+- Restored bundled CLI startup on macOS: completed commands no longer fail when their process group contains only zombies. Grove includes its CLI and needs no separate CLI installation.
+- Startup errors retain their real reason and offer Retry and Copy diagnostics. Removed the placeholder installation link and corrected the help links.
+- Added a read-only packaged CLI startup check and a minimal-PATH release gate to catch this failure before installation.
+
+## [0.4.0] - 3 November 2026
+
+### Added
+
+- Authoritative read-only deletion checks and exact branch-cleanup previews, with checked commits, comparison bases and per-target outcomes.
+- Session Activity receipts, health explanations, per-repository observation times and visible failed checks.
+- Runtime CLI digest and compatibility diagnostics, a pinned CLI input and a clean macOS build lane.
+
+### Fixed
+
+- Missing cached worktrees reconcile without repeated deletion failures. Routine deletion keeps safety checks enabled and keeps branches by default.
+- Failed merge, stale, diff and sync checks remain unknown; background errors, updater failures and effective configuration retain their actual meaning.
+- Commands own bounded process groups, batch progress and cancellation have identities, and recovery checkpoints use ordered atomic writes.
+- Updated dependencies and verified compatible test tooling to resolve the reported npm advisories.
+
+
 ## [0.3.12] - 6 October 2026
 
 ### Fixed

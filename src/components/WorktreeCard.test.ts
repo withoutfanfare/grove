@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import WorktreeCard from './WorktreeCard.vue'
@@ -146,7 +146,7 @@ describe('WorktreeCard selection', () => {
     const wrapper = mountCard()
     await flushPromises()
 
-    const contentRow = wrapper.find('[role="button"]')
+    const contentRow = wrapper.find('button[aria-expanded]')
     expect(contentRow.exists()).toBe(true)
 
     await contentRow.trigger('click')
@@ -166,6 +166,7 @@ describe('WorktreeCard selection checkbox', () => {
     resetWorktreeDiagnosticsForTests()
     resetTauriMocks()
     mockTauriInvoke.mockResolvedValue(undefined)
+    useRepoConfigStore().protectedBranches.grove = []
   })
 
   const selectableWt: Worktree = {
@@ -181,7 +182,9 @@ describe('WorktreeCard selection checkbox', () => {
 
   it('renders a selection checkbox', () => {
     const wrapper = mountSelectable()
-    expect(wrapper.find('[data-testid="wt-select"]').exists()).toBe(true)
+    const checkbox = wrapper.get('[data-testid="wt-select"]')
+    expect(checkbox.element.parentElement?.closest('[role="button"], button')).toBeNull()
+    expect(checkbox.attributes('aria-label')).toContain('feature/x')
   })
 
   it('emits toggle-select with the path and shift flag on click', async () => {
@@ -194,7 +197,7 @@ describe('WorktreeCard selection checkbox', () => {
 
   it('disables the checkbox for protected branches and does not emit', async () => {
     const repoConfig = useRepoConfigStore()
-    repoConfig.effectiveConfig = { protected_branches: ['main'] } as any
+    repoConfig.protectedBranches.grove = ['main']
     const wrapper = mountSelectable({ ...selectableWt, branch: 'main' })
     const box = wrapper.find('[data-testid="wt-select"]')
     expect(box.attributes('disabled')).toBeDefined()
@@ -238,3 +241,110 @@ function mountCardWithWorktree(wt: Worktree) {
 function diffStatCalls(): number {
   return mockTauriInvoke.mock.calls.filter(([command]) => command === 'get_diff_stats').length
 }
+
+describe('WorktreeCard diagnostics freshness', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    resetWorktreeDiagnosticsForTests()
+    resetTauriMocks()
+  })
+  afterEach(() => vi.useRealTimers())
+
+  it('re-checks after a new commit instead of showing the old diff', async () => {
+    const results = [diffStats, { ...diffStats, files_changed: 1, file_list: ['x'] }]
+    mockTauriInvoke.mockImplementation((command: string) =>
+      command === 'get_diff_stats' ? Promise.resolve(results.shift()) : Promise.resolve(undefined)
+    )
+    const wrapper = mountCardWithWorktree({ ...worktree, dirty: false })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="diff-stats"]').text()).toContain('5 files')
+
+    await wrapper.setProps({ worktree: { ...worktree, dirty: false, sha: 'def5678' } })
+    await flushPromises()
+    expect(diffStatCalls()).toBe(2)
+    expect(wrapper.get('[data-testid="diff-stats"]').text()).toContain('1 file')
+    wrapper.unmount()
+  })
+
+  it('reuses a fresh result but re-checks once it has expired', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    mockTauriInvoke.mockImplementation((command: string) =>
+      command === 'get_diff_stats' ? Promise.resolve(diffStats) : Promise.resolve(undefined)
+    )
+    const wrapper = mountCardWithWorktree({ ...worktree, dirty: false })
+    await flushPromises()
+    await wrapper.setProps({ worktree: { ...worktree, dirty: false } })
+    await flushPromises()
+    expect(diffStatCalls()).toBe(1)
+
+    vi.setSystemTime(Date.now() + 61_000)
+    await wrapper.setProps({ worktree: { ...worktree, dirty: false } })
+    await flushPromises()
+    expect(diffStatCalls()).toBe(2)
+    wrapper.unmount()
+  })
+
+  it('shows a failed comparison as unknown, never as no changes', async () => {
+    mockTauriInvoke.mockImplementation((command: string) =>
+      command === 'get_diff_stats' ? Promise.reject({ code: 'GIT_ERROR', message: 'bad revision origin/main' }) : Promise.resolve(undefined)
+    )
+    const wrapper = mountCardWithWorktree({ ...worktree, dirty: false })
+    await flushPromises()
+    const badge = wrapper.get('[data-testid="diff-stats-unknown"]')
+    expect(badge.text()).toBe('Diff unknown')
+    expect(badge.attributes('title')).toContain('bad revision origin/main')
+    wrapper.unmount()
+  })
+})
+
+describe('WorktreeCard locked worktrees', () => {
+  const lockedWt: Worktree = {
+    path: '/repos/grove/events',
+    branch: 'events-handover',
+    sha: 'abc1234',
+    dirty: false,
+    ahead: 0,
+    behind: 0,
+    locked: true,
+    lock_reason: 'Events work still to finish',
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    resetWorktreeDiagnosticsForTests()
+    resetTauriMocks()
+    mockTauriInvoke.mockResolvedValue(undefined)
+    useRepoConfigStore().protectedBranches.grove = ['main']
+  })
+
+  function mountLocked(wt: Worktree = lockedWt) {
+    return mount(WorktreeCard, {
+      props: { worktree: wt, repoName: 'grove' },
+      global: { stubs: { Dropdown: false, DropdownItem: false, WorktreeDetailsPanel: true } },
+    })
+  }
+
+  it('shows a Locked badge carrying the reason', () => {
+    const badge = mountLocked().get('[data-testid="locked-badge"]')
+    expect(badge.text()).toBe('Locked')
+    expect(badge.attributes('title')).toContain('Events work still to finish')
+  })
+
+  it('quotes a detached worktree path in the unlock command so the shell cannot expand it', () => {
+    const badge = mountLocked({ ...lockedWt, branch: '', path: "/repos/$HOME/it's" }).get('[data-testid="locked-badge"]')
+    expect(badge.attributes('title')).toContain(`git worktree unlock '/repos/$HOME/it'\\''s'`)
+  })
+
+  it('shows no Locked badge on an unlocked worktree', () => {
+    const wrapper = mountLocked({ ...lockedWt, locked: false, lock_reason: '' })
+    expect(wrapper.find('[data-testid="locked-badge"]').exists()).toBe(false)
+  })
+
+  it('cannot be ticked for batch delete', async () => {
+    const wrapper = mountLocked()
+    const box = wrapper.find('[data-testid="wt-select"]')
+    expect(box.attributes('disabled')).toBeDefined()
+    await box.trigger('click')
+    expect(wrapper.emitted('toggle-select')).toBeFalsy()
+  })
+})

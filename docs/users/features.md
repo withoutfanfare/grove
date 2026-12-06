@@ -113,6 +113,10 @@ Letter grades indicate worktree health:
 - **Dirty** (yellow) - Has uncommitted changes
 - **+N ahead** - Commits ahead of remote
 - **-N behind** - Commits behind remote
+- **Merged** - The worktree's commit is contained in the base branch. A cleanup candidate, not proof that removal is safe.
+- **Stale** - Behind the base branch by more than the configured threshold
+- **Mismatch** - The branch has been switched since the folder was made, so the folder name no longer matches the branch. A short custom folder name is not a mismatch.
+- **Locked** - The worktree is locked; hover the badge to see the reason. A locked worktree cannot be deleted, and cannot be ticked for batch delete.
 
 ### Path
 
@@ -126,17 +130,17 @@ Each worktree card has action buttons:
 
 Opens the worktree in your code editor.
 
-**Editor detection order:**
-1. Visual Studio Code
-2. Cursor
-3. System default
+**Which editor opens:** the one chosen in **Settings** (VS Code, Cursor,
+PhpStorm, Zed, Sublime Text, Vim, Neovim or a custom application). VS Code is
+the default. If that editor cannot be opened, Grove falls back to the system
+default for the folder.
 
 ### Open in Terminal
 
 Opens a new terminal window at the worktree path.
 
 **Terminal apps:**
-- macOS: Terminal.app
+- macOS: the terminal chosen in Settings (Terminal.app by default)
 - Windows: Command Prompt
 - Linux: gnome-terminal, konsole, xfce4-terminal, or xterm
 
@@ -160,7 +164,16 @@ Click the **⋯** button on any worktree card for the full set of actions. (Righ
 - **Pull** / **Sync** - Update from remote (Sync is disabled while the worktree is dirty)
 - **Open in** - Editor, Terminal, Git Client, Browser, and Finder
 - **Copy** - Path, branch name, URL, or a ready-made `cd` command
-- **Delete Worktree** - Remove it, with confirmation
+- **Lock Worktree / Unlock Worktree** - Lock a worktree so it cannot be removed (the CLI refuses even with force). Unlock asks for confirmation.
+- **Delete Worktree** - Remove it, after the removal safety check and a confirmation. Disabled while the worktree is locked.
+
+### Delete selected worktrees
+
+Select the worktrees and choose **Delete**. The dialog shows how many have been checked. **Delete N ready** removes only the named rows marked **Ready**, even while others are still being checked. Pending and blocked worktrees stay selected. Expand a blocked row for its reason, or choose **Check again** after resolving it.
+
+Git-ignored files can include local settings and databases as well as dependencies. Select **Keep ignored files in a recovery archive** to allow deletion when these files are the only obstacle. On confirmation, Grove writes a private compressed archive under `~/.grove/recovery/ignored/` and checks it against the files before removal. If the archive fails or the files change, Grove stops that worktree. The deletion result and Activity show the archive path. To recover files, unpack the archive into an empty folder. Archives use local disk space until you remove them yourself.
+
+Ordinary edits, untracked files, commits missing from local remote-tracking branches, locks and active sessions can each block removal. Grove also checks the current site, protected branches and, if you request a database drop, database ownership. The checks run again during deletion.
 
 ## Header Actions
 
@@ -267,7 +280,7 @@ On macOS, Grove uses native window vibrancy for a frosted-glass appearance that 
 
 2. **Auto-refresh** - Grove watches for filesystem changes and automatically refreshes when worktrees are added or removed
 
-3. **Right-click for actions** - Context menus provide quick access to common operations without clicking individual buttons
+3. **Use the ⋯ menu** - Every card's actions menu gives quick access to common operations (right-click does nothing)
 
 4. **Check grades** - Health grades help identify worktrees needing attention
 

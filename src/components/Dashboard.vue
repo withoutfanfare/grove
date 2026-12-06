@@ -5,14 +5,16 @@
  * The main application shell with sidebar, header, and content area.
  * Premium desktop-native design inspired by Linear, Raycast, and Arc.
  */
+import { confirmPull } from '../utils/confirmPull'
 import { onMounted, onUnmounted, watch, ref, computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useDebounceFn } from '@vueuse/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { useRepoConfigStore } from '../stores/repoConfig'
 import { useWorktreeStore, useSettingsStore } from '../stores'
 import { useRepos, useWorktrees, useWt, useOperationProgress, useAutoRefresh, useSearch, useKeyboardShortcuts, useListNavigation, useShortcutTooltip, useToast, useWorktreeWatcher, useCommandRegistry, useWorktreeFilters, useWorktreeSelection, useBackgroundFetch, useStaleDetection, useTrayBadge, useRecentSwitches, useUpdater, useOverview } from '../composables'
-import type { Worktree } from '../types'
+import type { Worktree, RemoveSelectedResult } from '../types'
 import type { WorktreeFilter, WorktreeSort } from '../composables'
 
 // Components
@@ -27,6 +29,8 @@ import HelpModal from './HelpModal.vue'
 import RepoManagementPanel from './RepoManagementPanel.vue'
 import HealthPanel from './HealthPanel.vue'
 import ServicesPanel from './ServicesPanel.vue'
+import ActivityPanel from './ActivityPanel.vue'
+import PruneConfirmDialog from './overview/PruneConfirmDialog.vue'
 import OperationProgressPanel from './OperationProgressPanel.vue'
 import ErrorBoundary from './ErrorBoundary.vue'
 import SearchInput from './SearchInput.vue'
@@ -36,7 +40,8 @@ import SelectionActionBar from './SelectionActionBar.vue'
 import BatchDeleteDialog from './BatchDeleteDialog.vue'
 import { SButton, SIconButton, SResizableSplit } from '@stuntrocket/ui'
 import { SkeletonCard } from './ui'
-import { copyPath, copyBranch, copyUrl, copyCdCommand } from '../utils/clipboard'
+import { copyPath, copyBranch, copyUrl, copyCdCommand, copyToClipboard } from '../utils/clipboard'
+import { redactHome } from '../composables/useRepos'
 
 /**
  * L4: Number of worktrees above which the list switches from animated
@@ -59,10 +64,9 @@ const {
   focusTransient,
 } = storeToRefs(store)
 
-const { fetchRepositories } = useRepos()
+const { fetchRepositories, checkAvailability, startupError } = useRepos()
 const {
   fetchWorktrees,
-  pruneRepo,
   pullAllWorktrees,
   pullSelectedWorktrees,
   removeSelectedWorktrees,
@@ -84,6 +88,17 @@ const {
   pause: pauseAutoRefresh,
   resume: resumeAutoRefresh,
 } = useAutoRefresh()
+
+// Toolbar freshness: the selected repo's own last successful load, plus a failed latest attempt
+const selectedRefreshError = computed(() => store.refreshErrors[selectedRepoName.value ?? ''])
+const freshnessText = computed(() =>
+  selectedRefreshError.value ? `Cached (${lastUpdatedText.value.toLowerCase()}) · refresh failed` : lastUpdatedText.value
+)
+const freshnessTitle = computed(() =>
+  selectedRefreshError.value
+    ? `Showing cached data. Latest refresh failed: ${selectedRefreshError.value}`
+    : `${lastUpdatedText.value}: local worktree status. Ahead/behind uses remote refs from the last fetch.`
+)
 
 // Overview refresh (used by ⌘R when no repository is selected)
 const { refreshAll: refreshOverview } = useOverview()
@@ -109,7 +124,7 @@ const searchInputRef = ref<{ focus: () => void } | null>(null)
 // Filtered worktrees: apply text search, then structured filters and sort
 const filteredWorktrees = computed(() => {
   const searched = searchFilterWorktrees(worktrees.value, (wt) =>
-    selectedRepoName.value ? settingsStore.getWorktreeNote(selectedRepoName.value, wt.branch) : ''
+    selectedRepoName.value ? settingsStore.getWorktreeNote(selectedRepoName.value, wt.branch || wt.path) : ''
   )
   return applyFiltersAndSort(searched)
 })
@@ -138,13 +153,13 @@ const worktreeNav = useListNavigation(() => filteredWorktrees.value)
 function selectPrevWorktree() {
   worktreeNav.navigateUp()
   const wt = worktreeNav.getCurrentItem()
-  if (wt) store.focusWorktree(wt.branch)
+  if (wt) store.focusWorktree(wt.branch || wt.path)
 }
 
 function selectNextWorktree() {
   worktreeNav.navigateDown()
   const wt = worktreeNav.getCurrentItem()
-  if (wt) store.focusWorktree(wt.branch)
+  if (wt) store.focusWorktree(wt.branch || wt.path)
 }
 
 // Content key for crossfade transitions when switching states
@@ -205,7 +220,8 @@ const fetchCounter = ref(0)
 // Silent when the list is already painted: a watcher event must update the
 // cards in place, never swap the whole list back to skeletons.
 const handleWorktreeChange = useDebounceFn(async () => {
-  if (selectedRepoName.value) {
+  // A batch refreshes once it finishes; listing mid-batch contends for the next item's Git locks.
+  if (selectedRepoName.value && !isBatchRunning.value) {
     await fetchWorktrees({ silent: store.isRepoLoaded(selectedRepoName.value) })
   }
 }, 500)
@@ -218,6 +234,38 @@ const unregisterWatcher = onWorktreeChanged(() => {
 // Global quick-switch shortcut listener (⌘⇧W) — opens the command palette
 let unlistenQuickSwitch: UnlistenFn | null = null
 
+// Bundled CLI startup failure: only a genuinely missing sidecar needs a reinstall
+const bundledCliMissing = computed(() => startupError.value?.code === 'BUNDLED_CLI_MISSING')
+const retryingStartup = ref(false)
+
+async function retryStartup() {
+  retryingStartup.value = true
+  try {
+    if (await checkAvailability()) await fetchRepositories()
+  } finally {
+    retryingStartup.value = false
+  }
+}
+
+async function copyStartupDiagnostics() {
+  let build: string
+  try {
+    build = JSON.stringify(await useWt().getBuildInfo(), null, 2)
+  } catch (e) {
+    const err = useWt().toWtError(e)
+    build = `Build info unavailable: ${err.code}: ${err.message}`
+  }
+  const failure = startupError.value
+  const text = redactHome([
+    'Grove startup diagnostics',
+    `Startup check: ${failure ? `${failure.code}: ${failure.message}` : 'passed'}`,
+    build,
+  ].join('\n'))
+  const result = await copyToClipboard(text)
+  if (result.success) toast.success('Diagnostics copied')
+  else toast.error('Could not copy diagnostics')
+}
+
 // Initial load
 onMounted(async () => {
   // Repository list is already loaded by App.vue during loading screen
@@ -226,8 +274,6 @@ onMounted(async () => {
     await fetchWorktrees({ silent: store.isRepoLoaded(selectedRepoName.value) })
     // Start auto-refresh after initial load
     startAutoRefresh()
-    // Start file watching for real-time updates
-    await startWatching(selectedRepoName.value)
   }
   // Start background fetch for remote tracking
   startBackgroundFetch()
@@ -250,7 +296,6 @@ onMounted(async () => {
 onUnmounted(() => {
   stopAutoRefresh()
   stopBackgroundFetch()
-  stopWatching()
   unregisterWatcher()
   cleanupWorktrees()
   if (unlistenQuickSwitch) {
@@ -264,35 +309,33 @@ onUnmounted(() => {
 // Record worktree switches in recent history
 watch(focusedBranch, (branch) => {
   if (branch && selectedRepoName.value) {
-    const wt = worktrees.value.find(w => w.branch === branch)
+    const wt = worktrees.value.find(w => (w.branch || w.path) === branch)
     if (wt) {
       recordSwitch(selectedRepoName.value, branch, wt.path)
     }
   }
 })
 
-// Drag-and-drop handlers for repository registration
-async function handleDragOver(e: DragEvent) {
-  e.preventDefault()
-  isDragOver.value = true
-}
-function handleDragLeave() {
-  isDragOver.value = false
-}
-async function handleDrop(e: DragEvent) {
-  e.preventDefault()
-  isDragOver.value = false
-
-  const files = e.dataTransfer?.files
-  if (!files || files.length === 0) return
-
-  // Get the dropped path from the file
-  const droppedPath = (files[0] as any).path as string | undefined
-  if (!droppedPath) {
-    toast.error('Could not read the dropped folder path')
-    return
+let unlistenDrop: UnlistenFn | undefined
+let disposed = false
+onMounted(async () => {
+  try {
+    const stop = await getCurrentWindow().onDragDropEvent(({ payload }) => {
+      isDragOver.value = payload.type === 'enter' || payload.type === 'over'
+      if (payload.type === 'drop' && payload.paths[0]) return registerDroppedRepository(payload.paths[0])
+    })
+    if (disposed) stop()
+    else unlistenDrop = stop
+  } catch (e) {
+    console.error('Could not listen for dropped folders', e)
   }
+})
+onUnmounted(() => {
+  disposed = true
+  unlistenDrop?.()
+})
 
+async function registerDroppedRepository(droppedPath: string) {
   try {
     const wtApi = useWt()
     await wtApi.registerRepository(droppedPath)
@@ -304,13 +347,16 @@ async function handleDrop(e: DragEvent) {
   }
 }
 
+const repoConfig = useRepoConfigStore()
+watch(selectedRepoName, repo => {
+  if (repo) void repoConfig.loadEffectiveConfig(repo).catch(() => {})
+}, { immediate: true })
+
 // Watch for repo selection changes with race condition protection
 watch(selectedRepoName, async (newName, oldName) => {
   if (newName && newName !== oldName) {
     // Clear search when switching repositories; filter and sort persist
     clearWorktreeSearch()
-    // Stop watching the old repo
-    await stopWatching()
     const currentFetch = ++fetchCounter.value
     // Stale-while-revalidate: cached repos were painted synchronously by
     // selectRepository, so revalidate silently (no skeleton flash).
@@ -320,15 +366,22 @@ watch(selectedRepoName, async (newName, oldName) => {
     if (currentFetch !== fetchCounter.value) return
     // Start auto-refresh for the new repository
     startAutoRefresh()
-    // Start file watching for real-time updates
-    if (currentFetch !== fetchCounter.value) return
-    await startWatching(newName)
   } else if (!newName) {
     // Stop auto-refresh and watching when no repository is selected
+    fetchCounter.value++
     stopAutoRefresh()
-    await stopWatching()
   }
 })
+
+watch(
+  () => JSON.stringify([selectedRepoName.value, store.isRepoLoaded(selectedRepoName.value ?? ''), ...worktrees.value.map(wt => wt.path)]),
+  () => {
+    const repo = selectedRepoName.value
+    if (repo && store.isRepoLoaded(repo)) void startWatching(repo, worktrees.value.map(wt => wt.path))
+    else void stopWatching()
+  },
+  { immediate: true }
+)
 
 function dismissError() {
   store.clearError()
@@ -377,7 +430,7 @@ watch(focusedBranch, (branch) => {
 // Keep J/K nav index in sync when focus changes from other sources (click/tray/Recent)
 watch(focusedBranch, (branch) => {
   if (!branch) return
-  const index = filteredWorktrees.value.findIndex(w => w.branch === branch)
+  const index = filteredWorktrees.value.findIndex(w => (w.branch || w.path) === branch)
   if (index !== -1) worktreeNav.selectIndex(index)
 })
 
@@ -403,31 +456,42 @@ const repoManagementInitialTab = ref<'config' | 'hooks'>('config')
 const showHelpModal = ref(false)
 const showHealthPanel = ref(false)
 const showServicesPanel = ref(false)
+const showActivityPanel = ref(false)
 const worktreeToDelete = ref<Worktree | null>(null)
 
 // Batch operations
 const showBatchDeleteDialog = ref(false)
 const activeBatchOp = ref<'pull_all' | 'remove_all' | null>(null)
-const lastBatchDeleteOptions = ref<{ deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }>({
-  deleteBranch: true,
-  dropDb: false,
-  skipBackup: false,
-})
-
-// Worktrees backing the open batch-delete dialog (snapshot of the selection)
-const batchDeleteWorktrees = computed(() => selection.selectedWorktrees(worktrees.value))
+const batchRepo = ref('')
+const retryDeletePaths = ref<string[] | null>(null)
+const batchDeleteWorktrees = computed(() => retryDeletePaths.value
+  ? worktrees.value.filter(wt => retryDeletePaths.value!.includes(wt.path))
+  : selection.selectedWorktrees(worktrees.value))
 
 // Operation state
-const isPruning = ref(false)
-const isPullingAll = ref(false)
+const showPruneDialog = ref(false)
+const isBatchRunning = ref(false)
 
 // Progress panel state
-const { progress, startListening, reset: resetProgress, getFailedItems, hasFailures, hasConflicts } = useOperationProgress()
+const { progress, startListening, markStopping, reset: resetProgress, hasFailures, hasConflicts } = useOperationProgress()
 const showProgressPanel = ref(false)
 const progressTitle = ref('')
 const progressValue = computed(() => progress.value)
 const progressHasFailures = computed(() => hasFailures())
 const progressHasConflicts = computed(() => hasConflicts())
+
+async function beginBatch(operation: string, items: string[], paths?: Map<string, string>): Promise<string | null> {
+  if (isBatchRunning.value) return null
+  isBatchRunning.value = true
+  try {
+    return await startListening(operation, items, paths)
+  } catch {
+    isBatchRunning.value = false
+    toast.error('Could not subscribe to operation progress; no action was started')
+    return null
+  }
+}
+
 
 function openCreateModal() {
   showCreateModal.value = true
@@ -456,6 +520,7 @@ function closeAllPanels() {
   showRepoManagementPanel.value = false
   showHealthPanel.value = false
   showServicesPanel.value = false
+  showActivityPanel.value = false
   if (showProgressPanel.value) {
     handleProgressPanelClose()
   }
@@ -494,6 +559,12 @@ function openHealthPanel() {
   showHealthPanel.value = true
 }
 
+function openActivityPanel() {
+  const wasOpen = showActivityPanel.value
+  closeAllPanels()
+  showActivityPanel.value = !wasOpen
+}
+
 function openServicesPanel() {
   if (showServicesPanel.value) {
     showServicesPanel.value = false
@@ -503,123 +574,96 @@ function openServicesPanel() {
   showServicesPanel.value = true
 }
 
-async function handlePrune() {
-  if (!selectedRepoName.value || isPruning.value) return
-
+// Branch clean-up always goes through the exact read-only plan and its confirmation
+function handlePrune() {
+  if (!selectedRepoName.value) return
   closeAllPanels()
-  progressTitle.value = 'Pruning Branches'
-  await startListening('prune', [])
-  showProgressPanel.value = true
-
-  // Pause auto-refresh during operation
-  pauseAutoRefresh()
-  isPruning.value = true
-  try {
-    const result = await pruneRepo(selectedRepoName.value, false)
-    // Close the progress panel — prune doesn't emit granular progress events
-    handleProgressPanelClose()
-    if (result) {
-      const refs = result.stale_refs_pruned
-      const merged = result.merged_branches?.length ?? 0
-      if (refs === 0 && merged === 0) {
-        toast.info('Nothing to clean up — repository is already tidy')
-      } else {
-        const parts: string[] = []
-        if (refs > 0) parts.push(`${refs} stale ref${refs === 1 ? '' : 's'} pruned`)
-        if (merged > 0) parts.push(`${merged} merged branch${merged === 1 ? '' : 'es'} found`)
-        toast.success(parts.join(', '))
-      }
-    }
-  } catch {
-    handleProgressPanelClose()
-    toast.error('Failed to clean up branches')
-  } finally {
-    isPruning.value = false
-    resumeAutoRefresh()
-  }
+  showPruneDialog.value = true
 }
 
-async function handlePullAll() {
-  if (!selectedRepoName.value || isPullingAll.value) return
+async function handlePruneDone() {
+  await fetchWorktrees({ silent: true })
+}
 
-  activeBatchOp.value = 'pull_all'
+function handlePullAll() {
+  return runConfirmedPull(worktrees.value, true)
+}
 
-  // Phase 5: Build a map of branch names to worktree paths for conflict resolution actions
-  const worktreePathMap = new Map<string, string>()
-  for (const wt of worktrees.value) {
-    if (wt.branch) {
-      worktreePathMap.set(wt.branch, wt.path)
-    }
+function handleBatchPull() {
+  return runConfirmedPull(selection.selectedWorktrees(worktrees.value), false, true)
+}
+
+async function runConfirmedPull(targets: Worktree[], all = false, fromSelection = false) {
+  const repo = selectedRepoName.value
+  if (!repo || isBatchRunning.value) return
+  if (!targets.length) {
+    toast.info(loadingWorktrees.value ? 'Worktrees are still loading. Try again in a moment.' : 'There are no worktrees to pull.')
+    return
   }
+  const paths = new Map(targets.map(wt => [wt.branch || wt.path, wt.path]))
+  const branches = [...paths.keys()]
+  if (!await confirmPull(targets.map(wt => `${repo} · ${wt.branch || 'Detached HEAD'} · ${wt.path}`))) return
+  if (selectedRepoName.value !== repo || isBatchRunning.value) return
 
-  // Don't pre-populate expected items - let the backend's progress events
-  // tell us what's being processed (ensures we show the correct repo's worktrees)
   closeAllPanels()
-  progressTitle.value = 'Pulling All Worktrees'
-  await startListening('pull_all', [], worktreePathMap)
+  activeBatchOp.value = 'pull_all'
+  batchRepo.value = repo
+  progressTitle.value = all ? 'Pulling All Worktrees' : `Pulling ${branches.length} Worktree${branches.length === 1 ? '' : 's'}`
+  const operationId = await beginBatch('pull_all', branches, paths)
+  if (!operationId) return
   showProgressPanel.value = true
-
-  // Pause auto-refresh during operation
   pauseAutoRefresh()
-  isPullingAll.value = true
   try {
-    const result = await pullAllWorktrees(selectedRepoName.value)
-    const failed = result?.worktrees.find(worktree => !worktree.success)
+    const result = all
+      ? await pullAllWorktrees(repo, operationId, [...paths])
+      : await pullSelectedWorktrees(repo, branches, [...paths.values()], operationId)
     if (!result) {
-      toast.error('Failed to pull worktrees')
-    } else if (failed || result.summary.failed > 0) {
-      toast.error(failed?.message || 'Failed to pull worktrees. Check the remote and your network, then try again.')
-    } else {
+      handleProgressPanelClose()
+      toast.error(error.value?.message || 'Failed to pull worktrees')
+    } else if (result.summary.failed || result.summary.cancelled) {
+      const failed = result.worktrees.find(wt => !wt.success)
+      toast.error(failed?.message || 'Some worktrees were not pulled. Review the results.')
+    } else if (all) {
       toast.success('Pull all completed successfully')
+    } else if (fromSelection) {
+      if (selectedRepoName.value === repo) selection.clear()
+    } else {
+      toast.success(`Pulled ${branches.length} worktree${branches.length === 1 ? '' : 's'}`)
     }
   } catch {
+    handleProgressPanelClose()
     toast.error('Failed to pull worktrees')
   } finally {
-    isPullingAll.value = false
-    resumeAutoRefresh()
-  }
-}
-
-async function handleBatchPull() {
-  if (!selectedRepoName.value) return
-  const branches = selection.selectedBranches(worktrees.value)
-  if (branches.length === 0) return
-
-  const worktreePathMap = new Map<string, string>()
-  for (const wt of worktrees.value) {
-    if (wt.branch) worktreePathMap.set(wt.branch, wt.path)
-  }
-
-  closeAllPanels()
-  activeBatchOp.value = 'pull_all'
-  progressTitle.value = `Pulling ${branches.length} Worktree${branches.length === 1 ? '' : 's'}`
-  await startListening('pull_all', branches, worktreePathMap)
-  showProgressPanel.value = true
-
-  pauseAutoRefresh()
-  try {
-    await pullSelectedWorktrees(selectedRepoName.value, branches)
-    selection.clear()
-  } catch {
-    toast.error('Failed to pull selected worktrees')
-  } finally {
+    isBatchRunning.value = false
     resumeAutoRefresh()
   }
 }
 
 function openBatchDeleteDialog() {
+  if (isBatchRunning.value) return
   if (selectionCount.value === 0) return
+  retryDeletePaths.value = null
   showBatchDeleteDialog.value = true
 }
 
-async function handleBatchDeleteConfirm(options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }) {
+function handleBatchDeselect(paths: string[]) {
+  const drop = new Set(paths)
+  if (retryDeletePaths.value) retryDeletePaths.value = retryDeletePaths.value.filter(p => !drop.has(p))
+  store.setSelection([...store.selectedPaths].filter(p => !drop.has(p)))
+  if (!batchDeleteWorktrees.value.length) showBatchDeleteDialog.value = false
+}
+
+async function handleBatchDeleteConfirm(confirmed: string[], options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored: boolean }) {
+  if (isBatchRunning.value) return
   showBatchDeleteDialog.value = false
-  if (!selectedRepoName.value) return
+  const repo = selectedRepoName.value
+  if (!repo) return
   // Detached worktrees have no branch, so they are removed by their path.
-  const branches = selection.selectedRemovalTargets(worktrees.value)
+  const selected = new Set(batchDeleteWorktrees.value.map(wt => wt.branch || wt.path))
+  const branches = confirmed.filter(target => selected.has(target))
   if (branches.length === 0) return
 
-  lastBatchDeleteOptions.value = options
+  batchRepo.value = repo
 
   const worktreePathMap = new Map<string, string>()
   for (const wt of worktrees.value) {
@@ -629,27 +673,36 @@ async function handleBatchDeleteConfirm(options: { deleteBranch: boolean; dropDb
   closeAllPanels()
   activeBatchOp.value = 'remove_all'
   progressTitle.value = `Deleting ${branches.length} Worktree${branches.length === 1 ? '' : 's'}`
-  await startListening('remove_all', branches, worktreePathMap)
+  const operationId = await beginBatch('remove_all', branches, worktreePathMap)
+  if (!operationId) return
   showProgressPanel.value = true
 
   pauseAutoRefresh()
   try {
-    const result = await removeSelectedWorktrees(selectedRepoName.value, branches, options)
-    if (result) {
-      const { succeeded, failed } = result.summary
-      if (failed > 0) {
-        toast.warning(`Deleted ${succeeded}, ${failed} failed`)
-        // Keep the selection: the progress panel shows the failures for retry,
-        // and the store prunes the successfully-deleted paths on the next refresh.
-      } else {
-        toast.success(`Deleted ${succeeded} worktree${succeeded === 1 ? '' : 's'}`)
-        selection.clear()
-      }
-    }
+    reportBatchRemoval(await removeSelectedWorktrees(repo, branches, options, operationId))
   } catch {
+    handleProgressPanelClose()
     toast.error('Failed to delete selected worktrees')
   } finally {
+    isBatchRunning.value = false
     resumeAutoRefresh()
+  }
+}
+
+function reportBatchRemoval(result: RemoveSelectedResult | null) {
+  if (!result) {
+    // The batch never ran, so no item will ever leave "pending": close the panel and say why.
+    handleProgressPanelClose()
+    toast.error(error.value?.message || 'Failed to delete selected worktrees')
+    return
+  }
+  const { succeeded, failed, cancelled } = result.summary
+  if (failed > 0 || cancelled > 0) {
+    toast.warning(`Deleted ${succeeded}, ${failed} failed, ${cancelled} not started`)
+    // Keep the selection: the progress panel shows the failures for retry,
+    // and the store prunes the successfully-deleted paths on the next refresh.
+  } else {
+    toast.success(`Deleted ${succeeded} worktree${succeeded === 1 ? '' : 's'}`)
   }
 }
 
@@ -676,46 +729,26 @@ watch(progressValue, (val) => {
 })
 
 async function handleCancelOperation() {
-  await cancelOperation()
+  const operationId = progress.value?.operationId
+  if (!operationId) return
+  markStopping()
+  await cancelOperation(operationId)
   // The operation will complete with remaining items marked as 'skipped'
   // We don't close the panel - user can see the final state
 }
 
 async function handleRetryFailed() {
-  const failedBranches = getFailedItems()
-  if (failedBranches.length === 0 || !selectedRepoName.value) return
-
-  // Phase 5: Build a map of branch names to worktree paths for conflict resolution actions
-  const worktreePathMap = new Map<string, string>()
-  for (const wt of worktrees.value) {
-    const key = wt.branch || wt.path
-    if (failedBranches.includes(key)) {
-      worktreePathMap.set(key, wt.path)
-    }
-  }
-
-  await resetProgress()
+  if (isBatchRunning.value || batchRepo.value !== selectedRepoName.value) return
+  const failedItems = progress.value?.items.filter(item => item.status === 'failed' || item.status === 'conflict') ?? []
+  const targets = worktrees.value.filter(wt => failedItems.some(item => item.worktreePath === wt.path && item.item === (wt.branch || wt.path)))
+  if (!targets.length) return
 
   if (activeBatchOp.value === 'remove_all') {
-    progressTitle.value = `Retrying ${failedBranches.length} Failed`
-    await startListening('remove_all', failedBranches, worktreePathMap)
-    pauseAutoRefresh()
-    try {
-      await removeSelectedWorktrees(selectedRepoName.value, failedBranches, lastBatchDeleteOptions.value)
-    } finally {
-      resumeAutoRefresh()
-    }
-    return
-  }
-
-  // Default: pull retry
-  progressTitle.value = `Retrying ${failedBranches.length} Failed`
-  await startListening('pull_all', failedBranches, worktreePathMap)
-  pauseAutoRefresh()
-  try {
-    await pullSelectedWorktrees(selectedRepoName.value, failedBranches)
-  } finally {
-    resumeAutoRefresh()
+    // Keep the failure details until the retry is confirmed; starting the batch closes them.
+    retryDeletePaths.value = targets.map(wt => wt.path)
+    showBatchDeleteDialog.value = true
+  } else {
+    await runConfirmedPull(targets)
   }
 }
 
@@ -739,8 +772,15 @@ async function handleOpenInTerminal(path: string) {
 function closeAllModals() {
   if (showCommandPalette.value) {
     showCommandPalette.value = false
+  } else if (showBatchDeleteDialog.value) {
+    // Before the progress panel: a retry dialog sits over it and must not discard its failures.
+    showBatchDeleteDialog.value = false
   } else if (showProgressPanel.value) {
     handleProgressPanelClose()
+  } else if (showPruneDialog.value) {
+    showPruneDialog.value = false
+  } else if (showActivityPanel.value) {
+    showActivityPanel.value = false
   } else if (showHealthPanel.value) {
     showHealthPanel.value = false
   } else if (showServicesPanel.value) {
@@ -777,7 +817,7 @@ function toggleCommandPalette() {
 
 // Helper to get the currently focused worktree object
 function getFocusedWorktree() {
-  return worktrees.value.find((wt) => wt.branch === focusedBranch.value) ?? null
+  return worktrees.value.find((wt) => (wt.branch || wt.path) === focusedBranch.value) ?? null
 }
 
 async function copyFocusedWorktreeValue(
@@ -908,7 +948,7 @@ const { commands: paletteCommands } = useCommandRegistry({
   },
   onPullWorktree: () => {
     const wt = getFocusedWorktree()
-    if (wt && selectedRepoName.value) pullWorktree(selectedRepoName.value, wt.branch)
+    if (wt && selectedRepoName.value) pullWorktree(selectedRepoName.value, wt.branch || wt.path)
   },
   onSyncWorktree: () => {
     const wt = getFocusedWorktree()
@@ -984,10 +1024,7 @@ async function handleTitlebarDrag(e: MouseEvent) {
 </script>
 
 <template>
-  <div class="h-screen flex flex-col bg-surface-base text-text-primary overflow-hidden"
-    @dragover.prevent="handleDragOver"
-    @dragleave="handleDragLeave"
-    @drop.prevent="handleDrop">
+  <div class="h-screen flex flex-col bg-surface-base text-text-primary overflow-hidden">
     <!-- Draggable title bar region for window movement (overlay titlebar mode) -->
     <div class="titlebar-drag-region" @mousedown.left="handleTitlebarDrag" />
 
@@ -1011,7 +1048,7 @@ async function handleTitlebarDrag(e: MouseEvent) {
     <!-- Update notification banner -->
     <UpdateBanner />
 
-    <!-- grove CLI not available state -->
+    <!-- Bundled grove CLI failed its startup check -->
     <div v-if="!wtAvailable" class="flex-1 flex items-center justify-center p-8">
       <div class="max-w-md text-center animate-fade-in">
         <div class="w-20 h-20 mx-auto mb-8 rounded-2xl bg-danger-muted flex items-center justify-center shadow-lg">
@@ -1021,20 +1058,31 @@ async function handleTitlebarDrag(e: MouseEvent) {
           </svg>
         </div>
         <h2 class="text-2xl font-semibold text-text-primary mb-3 tracking-tight">
-          grove CLI Not Found
+          {{ bundledCliMissing ? 'Bundled CLI is missing' : 'Bundled CLI could not start' }}
         </h2>
-        <p class="text-text-secondary mb-8 leading-relaxed">
-          The grove command-line tool is not installed or not in your PATH.
-          Please install grove to use this application.
+        <p class="text-text-secondary mb-4 leading-relaxed">
+          <template v-if="bundledCliMissing">
+            The grove command-line tool that ships inside Grove is missing from this copy of the app.
+            Reinstall Grove from the same download to restore it.
+          </template>
+          <template v-else>
+            Grove includes its own grove command-line tool, but it failed to start.
+          </template>
         </p>
-        <a href="https://github.com/your-org/grove" target="_blank"
-          class="inline-flex items-center gap-2 px-5 py-2.5 bg-accent hover:bg-accent-hover text-white font-medium rounded-xl transition-all duration-150 hover:shadow-glow">
-          <svg class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-            <path fill-rule="evenodd" clip-rule="evenodd"
-              d="M12 2C6.477 2 2 6.477 2 12c0 4.42 2.87 8.17 6.84 9.5.5.08.66-.23.66-.5v-1.69c-2.77.6-3.36-1.34-3.36-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.87 1.52 2.34 1.07 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.92 0-1.11.38-2 1.03-2.71-.1-.25-.45-1.29.1-2.64 0 0 .84-.27 2.75 1.02.79-.22 1.65-.33 2.5-.33.85 0 1.71.11 2.5.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.35.2 2.39.1 2.64.65.71 1.03 1.6 1.03 2.71 0 3.82-2.34 4.66-4.57 4.91.36.31.69.92.69 1.85V21c0 .27.16.59.67.5C19.14 20.16 22 16.42 22 12A10 10 0 0012 2z" />
-          </svg>
-          Installation Guide
-        </a>
+        <p data-testid="startup-error-reason"
+          class="mb-8 p-3 rounded-lg bg-surface-overlay text-left text-sm font-mono text-text-secondary break-words select-text">
+          {{ startupError ? `${startupError.code}: ${startupError.message}` : 'No reason was reported.' }}
+        </p>
+        <div class="flex items-center justify-center gap-3">
+          <button type="button" data-testid="startup-retry" :disabled="retryingStartup" @click="retryStartup"
+            class="px-5 py-2.5 bg-accent hover:bg-accent-hover disabled:opacity-60 text-white font-medium rounded-xl transition-all duration-150">
+            {{ retryingStartup ? 'Retrying…' : 'Retry' }}
+          </button>
+          <button type="button" data-testid="startup-copy-diagnostics" @click="copyStartupDiagnostics"
+            class="px-5 py-2.5 bg-surface-overlay hover:bg-surface-raised text-text-primary font-medium rounded-xl transition-all duration-150">
+            Copy diagnostics
+          </button>
+        </div>
       </div>
     </div>
 
@@ -1064,8 +1112,8 @@ async function handleTitlebarDrag(e: MouseEvent) {
                     <span class="topbar-live-dot" />
                     <span class="text-success">Live</span>
                   </span>
-                  <span class="topbar-updated" :title="lastUpdatedText">
-                    {{ isAutoRefreshing ? 'Refreshing...' : lastUpdatedText }}
+                  <span class="topbar-updated" :title="freshnessTitle">
+                    {{ isAutoRefreshing && !selectedRefreshError ? 'Refreshing...' : freshnessText }}
                   </span>
                 </span>
               </div>
@@ -1076,11 +1124,11 @@ async function handleTitlebarDrag(e: MouseEvent) {
               <div v-if="selectedRepo" class="topbar-actions">
                 <button
                   class="topbar-action"
-                  :disabled="isPullingAll"
+                  :disabled="isBatchRunning"
                   title="Pull all worktrees"
                   @click="handlePullAll"
                 >
-                  <svg class="w-3.5 h-3.5" :class="{ 'animate-pulse': isPullingAll }" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <svg class="w-3.5 h-3.5" :class="{ 'animate-pulse': isBatchRunning }" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                       d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                   </svg>
@@ -1095,11 +1143,11 @@ async function handleTitlebarDrag(e: MouseEvent) {
                 </button>
                 <button
                   class="topbar-action"
-                  :disabled="isPruning"
-                  title="Clean up stale references and find merged branches that can be safely removed"
+                  :disabled="showPruneDialog"
+                  title="Review and delete merged branches that have no worktree"
                   @click="handlePrune"
                 >
-                  <svg class="w-3.5 h-3.5" :class="{ 'animate-pulse': isPruning }" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                       d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                   </svg>
@@ -1141,6 +1189,18 @@ async function handleTitlebarDrag(e: MouseEvent) {
                   <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                       d="M5 12h14M5 12a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v4a2 2 0 01-2 2M5 12a2 2 0 00-2 2v4a2 2 0 002 2h14a2 2 0 002-2v-4a2 2 0 00-2-2m-2-4h.01M17 16h.01" />
+                  </svg>
+                </button>
+                <button
+                  class="topbar-icon"
+                  :class="{ 'topbar-icon-active': showActivityPanel }"
+                  title="Activity (this session)"
+                  aria-label="Activity"
+                  @click="openActivityPanel"
+                >
+                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                      d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
                   </svg>
                 </button>
                 <button
@@ -1326,10 +1386,10 @@ async function handleTitlebarDrag(e: MouseEvent) {
                   <!-- Animated list for smaller lists (better UX with transitions) -->
                   <div v-else class="space-y-2.5">
                     <TransitionGroup name="list" appear @before-enter="onListBeforeEnter" @after-enter="onListAfterEnter">
-                      <WorktreeCard v-for="(wt, index) in filteredWorktrees" :id="`worktree-${wt.branch}`" :key="wt.path"
+                      <WorktreeCard v-for="(wt, index) in filteredWorktrees" :id="`worktree-${wt.branch || wt.path}`" :key="wt.path"
                         :data-index="index"
-                        :worktree="wt" :repo-name="selectedRepoName!" :focused="focusedBranch === wt.branch"
-                        :initially-expanded="expandOnFocus && focusedBranch === wt.branch"
+                        :worktree="wt" :repo-name="selectedRepoName!" :focused="focusedBranch === (wt.branch || wt.path)"
+                        :initially-expanded="expandOnFocus && focusedBranch === (wt.branch || wt.path)"
                         @delete="handleDeleteWorktree" @select="handleSelectWorktree" @toggle-select="handleToggleSelect" />
                     </TransitionGroup>
                   </div>
@@ -1339,7 +1399,7 @@ async function handleTitlebarDrag(e: MouseEvent) {
             </ErrorBoundary>
           </div>
 
-          <SelectionActionBar
+          <SelectionActionBar :busy="isBatchRunning"
             :count="selectionCount"
             @pull="handleBatchPull"
             @delete="openBatchDeleteDialog"
@@ -1359,8 +1419,10 @@ async function handleTitlebarDrag(e: MouseEvent) {
     <BatchDeleteDialog
       :is-open="showBatchDeleteDialog"
       :worktrees="batchDeleteWorktrees"
+      :repo-name="selectedRepoName || ''"
       @close="showBatchDeleteDialog = false"
       @confirm="handleBatchDeleteConfirm"
+      @deselect="handleBatchDeselect"
     />
 
     <SettingsPanel :is-open="showSettingsPanel" @close="showSettingsPanel = false" />
@@ -1376,6 +1438,11 @@ async function handleTitlebarDrag(e: MouseEvent) {
     <HealthPanel :is-open="showHealthPanel" :repo-name="selectedRepoName || ''" @close="showHealthPanel = false" />
 
     <ServicesPanel :is-open="showServicesPanel" @close="showServicesPanel = false" />
+
+    <ActivityPanel :is-open="showActivityPanel" @close="showActivityPanel = false" />
+
+    <PruneConfirmDialog :is-open="showPruneDialog" :repos="selectedRepoName ? [selectedRepoName] : []"
+      @close="showPruneDialog = false" @done="handlePruneDone" />
 
     <!-- M6: ErrorBoundary around progress panel to prevent malformed data crashing app -->
     <ErrorBoundary>

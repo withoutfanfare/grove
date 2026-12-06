@@ -50,16 +50,10 @@ async function fetchHealth() {
   error.value = null
 
   try {
-    const result = await getRepoHealth(props.repoName)
-    if (result) {
-      health.value = result
-    } else {
-      // M16: Display more helpful error message
-      error.value = 'Unable to fetch health report. The repository may not have any worktrees.'
-    }
+    // Call the API directly so the real reason survives (the store wrapper swallows it)
+    health.value = await wtApi.getRepoHealth(props.repoName)
   } catch (e) {
-    // M16: Display actual error message from backend
-    error.value = e instanceof Error ? e.message : 'An unexpected error occurred while fetching health report'
+    error.value = wtApi.toWtError(e).message
   }
 
   loading.value = false
@@ -78,7 +72,7 @@ async function refreshHealthSilently() {
 async function fetchWorktreeMap() {
   try {
     const worktrees = await wtApi.listWorktrees(props.repoName)
-    worktreesByBranch.value = new Map(worktrees.map((wt) => [wt.branch, wt]))
+    worktreesByBranch.value = new Map(worktrees.map((wt) => [wt.branch || wt.path, wt]))
   } catch {
     worktreesByBranch.value = new Map()
   }
@@ -126,17 +120,18 @@ const issueGroups = computed<WorktreeIssueGroup[]>(() => {
   if (!result) return []
   const groups = new Map<string, WorktreeIssueGroup>()
   for (const issue of result.issues) {
-    let group = groups.get(issue.worktree)
+    const target = issue.worktree === '(detached)' && issue.path ? issue.path : issue.worktree
+    let group = groups.get(target)
     if (!group) {
-      const wtHealth = result.worktrees.find((wt) => wt.branch === issue.worktree)
+      const wtHealth = result.worktrees.find((wt) => issue.path ? wt.path === issue.path : wt.branch === issue.worktree)
       group = {
-        branch: issue.worktree,
+        branch: target,
         severity: issue.severity,
         grade: wtHealth?.grade,
         score: wtHealth?.score,
         findings: [],
       }
-      groups.set(issue.worktree, group)
+      groups.set(target, group)
     }
     // Critical outranks warning if entries disagree
     if (issue.severity === 'critical') group.severity = 'critical'
@@ -186,7 +181,9 @@ function worktreeFor(branch: string): Worktree | undefined {
 
 /** Hide path-dependent actions when the branch can't be resolved to a worktree */
 function visibleActions(branch: string, actions: HealthFindingAction[]): HealthFindingAction[] {
-  if (worktreeFor(branch)) return actions
+  const wt = worktreeFor(branch)
+  if (wt && !wt.branch) return actions.filter(action => action.id !== 'sync')
+  if (wt) return actions
   return actions.filter((action) => action.id !== 'open-editor' && action.id !== 'remove')
 }
 
@@ -394,7 +391,8 @@ function getSeverityStyle(severity: string) {
           <div class="text-right">
             <p class="text-xs font-medium text-text-muted uppercase tracking-wider mb-2">Score</p>
             <p :class="overallGradeStyle.text" class="text-3xl font-semibold tabular-nums">
-              {{ health.overall_score }}<span class="text-lg text-text-muted">/100</span>
+              <template v-if="health.overall_grade !== '?'">{{ health.overall_score }}<span class="text-lg text-text-muted">/100</span></template>
+              <template v-else>Unknown</template>
             </p>
           </div>
         </div>
@@ -499,13 +497,13 @@ function getSeverityStyle(severity: string) {
         <div class="space-y-2">
           <div
             v-for="wt in health.worktrees"
-            :key="wt.branch"
+            :key="wt.path || wt.branch"
             class="flex items-center justify-between gap-3 p-3 bg-surface-overlay rounded-lg border border-white/[0.04] group hover:border-white/[0.06] transition-colors"
           >
             <div class="flex items-center gap-3 min-w-0">
               <GradeBadge :grade="wt.grade" :score="wt.score" />
               <div class="min-w-0">
-                <span class="block text-sm text-text-primary font-mono truncate">{{ wt.branch }}</span>
+                <span class="block text-sm text-text-primary font-mono truncate">{{ wt.branch === '(detached)' && wt.path ? wt.path : wt.branch }}</span>
                 <span v-if="worktreeFindingTitles(wt.issues)" class="block text-2xs text-text-muted truncate mt-0.5">
                   {{ worktreeFindingTitles(wt.issues) }}
                 </span>

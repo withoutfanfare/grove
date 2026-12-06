@@ -1,930 +1,249 @@
-# wt JSON API Specification
+# grove JSON API
 
-> Version: 1.0.0-draft
-> Last Updated: 2026-01-07
-> Status: Draft for Tauri GUI Integration
+> Last checked against grove-cli: 2026-11-29
+> Source of truth: `lib/commands/*.sh` in [grove-cli](https://github.com/withoutfanfare/grove-cli). Where this page and the CLI disagree, the CLI wins.
 
 ## Overview
 
-This document specifies the JSON output format for the `wt` worktree manager CLI. The JSON API enables programmatic integration with GUI applications, scripts, and automation tools.
+The `grove` CLI can print JSON instead of text, so that Grove (the Tauri app), scripts and other tools can drive it. Grove runs the CLI as a bundled sidecar and parses this output. The Rust side lives in `src-tauri/src/wt.rs` and `src-tauri/src/types.rs`.
 
-### Purpose
+### Design principles
 
-The primary use case is enabling a **Tauri desktop application** to provide:
-- Visual dashboard for worktree management
-- Team-friendly interface for developers unfamiliar with CLI workflows
-- Real-time status monitoring across multiple repositories
-
-### Design Principles
-
-1. **CLI-first** - JSON output complements, not replaces, human-readable output
-2. **Consistent schemas** - Field names and types are predictable across commands
-3. **Fail-safe** - Errors return structured JSON with actionable information
-4. **Backwards compatible** - New fields may be added; existing fields won't change type
+1. **CLI first** - JSON output complements the human-readable output.
+2. **Consistent schemas** - field names and types are predictable across commands.
+3. **Structured errors** - failures return a JSON error object and a non-zero exit code.
+4. **Additive changes** - new fields may be added; existing fields keep their type.
 
 ---
 
-## Global Conventions
+## Global conventions
 
-### Enabling JSON Output
+### Enabling JSON output
 
-All commands support the `--json` flag:
+Pass `--json`. Put it before or after the command name; both work.
 
 ```bash
-wt ls --json              # Compact JSON output
-wt ls --json --pretty     # Pretty-printed with colours (TTY only)
+grove ls my-repo --json
+grove --json ls my-repo
 ```
 
-Environment variables:
-```bash
-JSON_OUTPUT=true wt ls    # Enable JSON via environment
-PRETTY_JSON=true wt ls --json  # Enable pretty-printing
-```
+`--pretty` pretty-prints the output.
 
-### Data Types
+### Field naming
 
-| Type | JSON | Example | Notes |
-|------|------|---------|-------|
-| String | `"string"` | `"feature/login"` | UTF-8, special chars escaped |
-| Boolean | `true`/`false` | `true` | Never `"true"` as string |
-| Integer | `number` | `42` | No decimals for counts |
-| Float | `number` | `85.5` | Used for scores/percentages |
-| Null | `null` | `null` | Explicit absence of value |
-| Array | `[...]` | `[{...}, {...}]` | Homogeneous objects |
-| Object | `{...}` | `{"key": "value"}` | Nested structures |
-
-### Field Naming
-
-- **snake_case** for all field names
-- **Consistent naming** across commands:
-  - `path` - Filesystem path to worktree
-  - `branch` - Git branch name
-  - `repo` - Repository name
-  - `url` - HTTP URL (Herd site URL)
-  - `sha` - Git commit SHA (short form, 7 chars)
-  - `dirty` - Boolean for uncommitted changes
-  - `ahead` / `behind` - Integer commit counts
+- `snake_case` for field names, with one exception: `ls` emits `lastAccessed` in camelCase.
+- Common names: `path`, `branch`, `repo`, `url`, `sha` (short form), `dirty`, `ahead`, `behind`.
+- Counts that cannot be worked out (for example, no upstream) are `null`, never a placeholder string.
 
 ### Timestamps
 
-ISO 8601 format with timezone:
-```json
-"created_at": "2026-01-07T14:30:00Z"
-"accessed_at": "2026-01-07T14:30:00+00:00"
-```
+Most commands give Unix timestamps in seconds (`accessed_at`, `last_commit_at`). `ls` is the exception: `lastAccessed` and `checked_at` are ISO 8601 strings in UTC.
 
-### Exit Codes
+### Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
 | 1 | General error |
-| 2 | Invalid arguments |
-| 3 | Git operation failed |
-| 4 | Database operation failed |
-| 5 | Hook execution failed |
+| 2 | Invalid input (`INVALID_INPUT`) |
+| 3 | Not found (`REPO_NOT_FOUND`, `BRANCH_NOT_FOUND`, `WORKTREE_NOT_FOUND`) or already registered (`REPO_EXISTS`) |
+| 4 | Git failure, worktree already exists, protected branch, or a database or site in use (`GIT_ERROR`, `WORKTREE_EXISTS`, `PROTECTED_BRANCH`, `DATABASE_IN_USE`, `SITE_IN_USE`) |
+| 5 | Database, hook or I/O failure (`DATABASE_UNKNOWN`, `DATABASE_UNSAFE`, `HOOK_FAILED`, `IO_ERROR`, `COMMAND_FAILED`) |
+| 6 | Removal refused (`REMOVAL_BLOCKED`, `WORKTREE_IN_USE`, `WORKTREE_LOCKED`) |
+
+To see every code in use, search the CLI for `error_exit`.
+
+### Error format
+
+With `--json`, an error is printed to stdout as:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "WORKTREE_LOCKED",
+    "message": "worktree is locked (reason); run 'grove unlock my-repo feature/x' first if you really mean to remove it"
+  }
+}
+```
+
+The exit code follows the table above. `error.code` is the stable part; `error.message` is for people.
 
 ---
 
-## Implemented Commands
+## Commands
 
-### `wt ls`
+### `grove repos`
 
-Lists all worktrees for a repository.
-
-**Usage:**
 ```bash
-wt ls [repo] --json
+grove repos --json
 ```
 
-**Response:** Array of worktree objects
+Array of `{ "name": string, "worktrees": integer }`.
+
+### `grove ls`
+
+Lists the worktrees of one repository.
+
+```bash
+grove ls <repo> --json
+```
+
+Response: an array of worktree objects (`[]` when there are none).
 
 ```json
-[
-  {
-    "path": "/Users/example/Herd/example-app--staging",
-    "branch": "staging",
-    "sha": "abc1234",
-    "url": "http://example-app--staging.test",
-    "dirty": false,
-    "ahead": 0,
-    "behind": 2,
-    "mismatch": false,
-    "health_grade": "A",
-    "health_score": 95
-  },
-  {
-    "path": "/Users/example/Herd/example-app--feature-auth",
-    "branch": "feature/auth",
-    "sha": "def5678",
-    "url": "http://example-app--feature-auth.test",
-    "dirty": true,
-    "ahead": 3,
-    "behind": 0,
-    "mismatch": false,
-    "health_grade": "B",
-    "health_score": 78
-  }
-]
+{
+  "path": "/Users/example/Herd/example-app-worktrees/staging",
+  "branch": "staging",
+  "sha": "8e8b50d",
+  "url": "https://example-app.test",
+  "dirty": false,
+  "ahead": 0,
+  "behind": 0,
+  "mismatch": false,
+  "locked": false,
+  "lock_reason": "",
+  "health_grade": "A",
+  "health_score": 95,
+  "lastAccessed": "2026-09-25T07:28:30Z",
+  "merged": false,
+  "stale": false,
+  "base_ref": "origin/develop",
+  "base_sha": "9a7501bf96f0...",
+  "head_sha": "8e8b50d55627...",
+  "behind_base": 1,
+  "behind_threshold": 50,
+  "checked_at": "2026-11-29T22:47:55Z"
+}
 ```
-
-**Fields:**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `path` | string | Absolute filesystem path |
-| `branch` | string | Git branch name |
-| `sha` | string | Short commit SHA (7 chars) |
-| `url` | string | Herd site URL (may be empty if not configured) |
-| `dirty` | boolean | Has uncommitted changes |
-| `ahead` | integer | Commits ahead of tracking branch |
-| `behind` | integer | Commits behind tracking branch |
-| `mismatch` | boolean | HEAD doesn't match expected branch |
-| `health_grade` | string | Letter grade: A, B, C, D, F |
-| `health_score` | integer | Numeric score 0-100 |
-
----
-
-### `wt status`
-
-Detailed status of all worktrees in a repository.
-
-**Usage:**
-```bash
-wt status [repo] --json
-```
-
-**Response:** Array of status objects
-
-```json
-[
-  {
-    "branch": "staging",
-    "path": "/Users/example/Herd/example-app--staging",
-    "sha": "abc1234",
-    "dirty": false,
-    "changes": 0,
-    "ahead": 0,
-    "behind": 2,
-    "stale": false,
-    "age": "2 hours ago",
-    "age_days": 0,
-    "merged": false
-  },
-  {
-    "branch": "feature/old-work",
-    "path": "/Users/example/Herd/example-app--feature-old-work",
-    "sha": "xyz9999",
-    "dirty": false,
-    "changes": 0,
-    "ahead": 0,
-    "behind": 45,
-    "stale": true,
-    "age": "3 weeks ago",
-    "age_days": 21,
-    "merged": true
-  }
-]
-```
-
-**Fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `branch` | string | Git branch name |
-| `path` | string | Absolute filesystem path |
+| `path` | string | Absolute path of the worktree |
+| `branch` | string | Branch name (empty for a detached HEAD) |
 | `sha` | string | Short commit SHA |
-| `dirty` | boolean | Has uncommitted changes |
-| `changes` | integer | Number of changed files |
-| `ahead` | integer | Commits ahead of tracking branch |
-| `behind` | integer | Commits behind tracking branch |
-| `stale` | boolean | No commits in threshold period |
-| `age` | string | Human-readable last commit age |
-| `age_days` | integer | Days since last commit |
-| `merged` | boolean | Branch has been merged to base |
+| `url` | string | Site URL (may be empty) |
+| `dirty` | boolean | Has uncommitted changes, or the status could not be read |
+| `ahead` / `behind` | integer or null | Commits ahead of or behind the branch's upstream; `null` when unknown |
+| `mismatch` | boolean | The branch has been switched since the folder was made, so the folder name no longer matches the branch |
+| `locked` | boolean | The worktree is locked with `grove lock`; removal is refused until it is unlocked |
+| `lock_reason` | string | Why it was locked; empty when `locked` is false or no reason was given |
+| `health_grade` | string | `A`, `B`, `C`, `D`, `F`, or `?` when the comparison could not be trusted |
+| `health_score` | integer | 0 to 100 |
+| `lastAccessed` | string or null | ISO 8601 timestamp |
+| `merged` | boolean or null | The branch is contained in the base branch; `null` when unknown |
+| `stale` | boolean or null | Behind the base by more than `behind_threshold` |
+| `base_ref`, `base_sha`, `head_sha` | string | What the merge and stale checks compared |
+| `behind_base` | integer or null | Commits behind the base branch |
+| `behind_threshold` | integer | The stale threshold in use (`GROVE_STALE_THRESHOLD`, default 50) |
+| `checked_at` | string | When the comparison was made |
 
----
+### `grove status`
 
-### `wt repos`
-
-Lists all repositories with worktree counts.
-
-**Usage:**
 ```bash
-wt repos --json
+grove status <repo> --json
 ```
 
-**Response:** Array of repository objects
+Array of `{ branch, path, sha, dirty, changes, ahead, behind, stale, age, age_days, merged }`. `changes` is the number of changed files; `age` is text such as `3mo`; `age_days` is an integer.
 
-```json
-[
-  {
-    "name": "example-app",
-    "worktrees": 4
-  },
-  {
-    "name": "my-project",
-    "worktrees": 2
-  }
-]
-```
+### `grove add`
 
-**Fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `name` | string | Repository name |
-| `worktrees` | integer | Number of active worktrees |
-
----
-
-### `wt add`
-
-Creates a new worktree. Returns details of the created worktree.
-
-**Usage:**
 ```bash
-wt add <repo> <branch> --json
+grove add <repo> <branch> --json
 ```
 
-**Response:** Single worktree object
+Response: `{ "path", "url", "branch", "database" }`, all strings. Hooks run as part of the command.
 
-```json
-{
-  "path": "/Users/example/Herd/example-app--feature-new",
-  "url": "http://example-app--feature-new.test",
-  "branch": "feature/new",
-  "database": "example_app__feature_new"
-}
-```
+### `grove rm`
 
-**Fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `path` | string | Absolute path to created worktree |
-| `url` | string | Herd site URL |
-| `branch` | string | Git branch name |
-| `database` | string | Database name (if created) |
-
----
-
-### `wt summary`
-
-Comprehensive status of a single worktree with commit details.
-
-**Usage:**
 ```bash
-wt summary [repo] [branch] --json
+grove rm <repo> <branch> --json
 ```
 
-**Response:** Single summary object
+Response: `{ "success": true, "repo", "branch", "path", "branch_deleted": boolean, "db_drop_requested": boolean, "ignored_archive": string }`.
 
-```json
-{
-  "repo": "example-app",
-  "branch": "feature/auth",
-  "path": "/Users/example/Herd/example-app--feature-auth",
-  "base": "origin/staging",
-  "ahead": 3,
-  "behind": 1,
-  "ahead_commits_total": 3,
-  "behind_commits_total": 1,
-  "uncommitted": {
-    "total": 2,
-    "staged": 1,
-    "modified": 1,
-    "untracked": 0
-  },
-  "diff": {
-    "shortstat": "4 files changed, 120 insertions(+), 15 deletions(-)",
-    "summary": "app/Http/Controllers/AuthController.php | 45 ++++\napp/Models/User.php | 12 +-"
-  },
-  "ahead_commits": [
-    {"sha": "abc1234", "subject": "Add login endpoint"},
-    {"sha": "def5678", "subject": "Add password reset"},
-    {"sha": "ghi9012", "subject": "Add session management"}
-  ],
-  "behind_commits": [
-    {"sha": "xyz7890", "subject": "Fix homepage layout"}
-  ]
-}
-```
+With `--keep-ignored`, `ignored_archive` gives the path to the verified compressed archive. It is empty when no archive was needed. A failed archive or a change to the ignored files before removal stops that worktree with `RECOVERY_FAILED`. Pass the same option to `removal-check` for a read-only preview.
 
-**Fields:**
+A locked worktree is refused even with `-f`: the command fails with `WORKTREE_LOCKED` (exit 6). Other safety refusals use `REMOVAL_BLOCKED` or `WORKTREE_IN_USE` (exit 6) and `PROTECTED_BRANCH` (exit 4).
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `repo` | string | Repository name |
-| `branch` | string | Current branch |
-| `path` | string | Worktree path |
-| `base` | string | Tracking/comparison branch |
-| `ahead` | integer | Commits ahead of base |
-| `behind` | integer | Commits behind base |
-| `ahead_commits_total` | integer | Total ahead count |
-| `behind_commits_total` | integer | Total behind count |
-| `uncommitted` | object | Uncommitted changes breakdown |
-| `uncommitted.total` | integer | Total uncommitted files |
-| `uncommitted.staged` | integer | Staged file count |
-| `uncommitted.modified` | integer | Modified file count |
-| `uncommitted.untracked` | integer | Untracked file count |
-| `diff` | object | Diff statistics |
-| `diff.shortstat` | string | Git shortstat output |
-| `diff.summary` | string | File-by-file change summary |
-| `ahead_commits` | array | List of commits ahead |
-| `behind_commits` | array | List of commits behind |
-| `*.sha` | string | Commit SHA |
-| `*.subject` | string | Commit message subject line |
+### `grove lock` and `grove unlock`
 
----
-
-## Planned Commands
-
-The following commands require JSON output implementation for full Tauri GUI support.
-
-### `wt info` (Priority 1)
-
-Detailed information about a single worktree.
-
-**Planned Usage:**
 ```bash
-wt info [repo] [branch] --json
+grove lock <repo> <branch> [reason] --json
+grove unlock <repo> <branch> --json
 ```
 
-**Planned Response:**
+Response: `{ "success": true, "repo", "branch", "path", "locked": boolean, "lock_reason": string }`.
 
-```json
-{
-  "repo": "example-app",
-  "branch": "feature/auth",
-  "path": "/Users/example/Herd/example-app--feature-auth",
-  "url": "http://example-app--feature-auth.test",
-  "bare_repo": "/Users/example/Herd/.bare/example-app.git",
-  "database": {
-    "name": "example_app__feature_auth",
-    "exists": true,
-    "size_bytes": 52428800,
-    "size_human": "50M"
-  },
-  "git": {
-    "sha": "abc1234def5678",
-    "sha_short": "abc1234",
-    "branch": "feature/auth",
-    "tracking": "origin/feature/auth",
-    "ahead": 0,
-    "behind": 0,
-    "dirty": true,
-    "changes": 3
-  },
-  "disk": {
-    "size_bytes": 256901120,
-    "size_human": "245M"
-  },
-  "framework": {
-    "detected": "laravel",
-    "version": "11.x",
-    "php_version": "8.3"
-  },
-  "timestamps": {
-    "created_at": "2026-01-05T09:15:00Z",
-    "accessed_at": "2026-01-07T14:30:00Z",
-    "last_commit_at": "2026-01-07T12:00:00Z"
-  },
-  "health": {
-    "grade": "B",
-    "score": 78,
-    "issues": [
-      "3 uncommitted changes",
-      "No recent commits (2 days)"
-    ]
-  }
-}
-```
+`grove unlock <repo>` with no branch is a different command: it clears stale git lock files in the repository.
 
----
+### `grove info`
 
-### `wt branches` (Priority 1 - New Command)
-
-Lists available branches for creating worktrees.
-
-**Planned Usage:**
 ```bash
-wt branches <repo> --json
+grove info <repo> <branch> --json
 ```
 
-**Planned Response:**
+Response, grouped by topic: `repo`, `branch`, `path`, `url`, `bare_repo`, then the objects `database` (`name`, `exists`), `git` (`sha`, `sha_short`, `branch`, `tracking`, `ahead`, `behind`, `dirty`, `changes`, `last_message`, `last_author`, `last_date`), `uncommitted` (`total`, `staged`, `modified`, `untracked`), `disk` (`size_bytes`, `size_human`, `node_modules_bytes`, `vendor_bytes`), `framework` (`detected`, `version`, `php_version`, `node_deps`), `timestamps` (`accessed_at`, `last_commit_at`, Unix seconds) and `health` (`grade`, `score`, `issues`).
 
-```json
-{
-  "repo": "example-app",
-  "branches": [
-    {
-      "name": "main",
-      "type": "local",
-      "has_worktree": true,
-      "worktree_path": "/Users/example/Herd/example-app--main",
-      "sha": "abc1234",
-      "last_commit_at": "2026-01-06T10:00:00Z"
-    },
-    {
-      "name": "staging",
-      "type": "local",
-      "has_worktree": true,
-      "worktree_path": "/Users/example/Herd/example-app--staging",
-      "sha": "def5678",
-      "last_commit_at": "2026-01-07T09:00:00Z"
-    },
-    {
-      "name": "feature/checkout-flow",
-      "type": "remote",
-      "has_worktree": false,
-      "worktree_path": null,
-      "sha": "ghi9012",
-      "last_commit_at": "2026-01-04T15:30:00Z"
-    }
-  ]
-}
-```
+### `grove summary`
 
-**Fields:**
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `name` | string | Branch name |
-| `type` | string | `"local"` or `"remote"` |
-| `has_worktree` | boolean | Worktree exists for this branch |
-| `worktree_path` | string\|null | Path if worktree exists |
-| `sha` | string | Latest commit SHA |
-| `last_commit_at` | string | ISO 8601 timestamp |
-
----
-
-### `wt recent` (Priority 1)
-
-Recently accessed worktrees across all repositories.
-
-**Planned Usage:**
 ```bash
-wt recent [count] --json
+grove summary <repo> <branch> --json
 ```
 
-**Planned Response:**
+Response: `repo`, `branch`, `path`, `base`, `ahead`, `behind`, `ahead_commits_total`, `behind_commits_total`, `uncommitted` (`total`, `staged`, `modified`, `untracked`), `diff` (`shortstat`, `summary`), and the arrays `ahead_commits` and `behind_commits` of `{ sha, subject }`.
 
-```json
-[
-  {
-    "repo": "example-app",
-    "branch": "staging",
-    "path": "/Users/example/Herd/example-app--staging",
-    "url": "http://example-app--staging.test",
-    "accessed_at": "2026-01-07T14:30:00Z",
-    "dirty": false
-  },
-  {
-    "repo": "my-project",
-    "branch": "develop",
-    "path": "/Users/example/Herd/my-project--develop",
-    "url": "http://my-project--develop.test",
-    "accessed_at": "2026-01-07T12:15:00Z",
-    "dirty": true
-  }
-]
-```
+### `grove recent`
 
----
-
-### `wt health` (Priority 1)
-
-Repository health analysis.
-
-**Planned Usage:**
 ```bash
-wt health [repo] --json
+grove recent [count] --json
 ```
 
-**Planned Response:**
+Array of `{ repo, branch, path, url, accessed_at, accessed_ago, dirty }`. `accessed_at` is Unix seconds.
 
-```json
-{
-  "repo": "example-app",
-  "overall_grade": "B",
-  "overall_score": 82,
-  "worktree_count": 4,
-  "summary": {
-    "healthy": 2,
-    "warning": 1,
-    "critical": 1
-  },
-  "issues": [
-    {
-      "severity": "warning",
-      "worktree": "feature/old-work",
-      "message": "Stale worktree (21 days since last commit)"
-    },
-    {
-      "severity": "critical",
-      "worktree": "bugfix/urgent",
-      "message": "45 commits behind staging"
-    }
-  ],
-  "worktrees": [
-    {
-      "branch": "staging",
-      "grade": "A",
-      "score": 95,
-      "issues": []
-    },
-    {
-      "branch": "feature/auth",
-      "grade": "B",
-      "score": 78,
-      "issues": ["3 uncommitted changes"]
-    }
-  ]
-}
-```
+### `grove health`
 
----
-
-### `wt doctor` (Priority 2)
-
-System requirements and configuration check.
-
-**Planned Usage:**
 ```bash
-wt doctor --json
+grove health <repo> --json
 ```
 
-**Planned Response:**
+Response: `repo`, `overall_grade`, `overall_score` (and `score`, the same number), `worktree_count`, `summary` (`healthy`, `warning`, `critical` counts), `issues` (array of `{ path, severity, worktree, message }`) and `worktrees` (array of `{ path, branch, grade, score, issues }`).
 
-```json
-{
-  "status": "ok",
-  "version": "2.0.0",
-  "checks": [
-    {
-      "name": "git",
-      "status": "ok",
-      "version": "2.43.0",
-      "message": "Git is installed and up to date"
-    },
-    {
-      "name": "herd",
-      "status": "ok",
-      "version": "1.9.0",
-      "message": "Laravel Herd is running",
-      "herd_root": "/Users/example/Herd"
-    },
-    {
-      "name": "mysql",
-      "status": "ok",
-      "version": "8.0.35",
-      "message": "MySQL is accessible"
-    },
-    {
-      "name": "fzf",
-      "status": "optional",
-      "version": null,
-      "message": "fzf not installed (optional, for interactive branch selection)"
-    },
-    {
-      "name": "hooks",
-      "status": "ok",
-      "count": 3,
-      "message": "3 hooks configured"
-    }
-  ],
-  "config": {
-    "herd_root": "/Users/example/Herd",
-    "bare_dir": ".bare",
-    "default_base": "origin/staging",
-    "protected_branches": ["main", "master", "staging"]
-  }
-}
-```
+### `grove branches`
 
----
-
-### `wt clean` (Priority 3)
-
-Cleanup analysis for stale/merged worktrees.
-
-**Planned Usage:**
 ```bash
-wt clean [repo] --json
+grove branches <repo> --json
 ```
 
-**Planned Response:**
+Response: `{ "repo": string, "branches": [ { name, type, has_worktree, upstream_gone, worktree_path, sha, last_commit_at } ] }`. `type` is `local` or `remote`; `last_commit_at` is Unix seconds.
 
-```json
-{
-  "repo": "example-app",
-  "candidates": [
-    {
-      "branch": "feature/old-work",
-      "path": "/Users/example/Herd/example-app--feature-old-work",
-      "reason": "merged",
-      "merged_to": "staging",
-      "age_days": 21,
-      "disk_bytes": 245000000,
-      "disk_human": "245M",
-      "database": "example_app__feature_old_work",
-      "safe_to_remove": true
-    },
-    {
-      "branch": "experiment/testing",
-      "path": "/Users/example/Herd/example-app--experiment-testing",
-      "reason": "stale",
-      "merged_to": null,
-      "age_days": 45,
-      "disk_bytes": 180000000,
-      "disk_human": "180M",
-      "database": null,
-      "safe_to_remove": false
-    }
-  ],
-  "total_disk_recoverable": 425000000,
-  "total_disk_human": "425M"
-}
+### `grove prune`
+
+```bash
+grove prune <repo> --json
 ```
+
+Clears stale worktree references and lists local branches already merged into the base branch. It deletes those branches only with `-f`. Response: `{ "repo", "stale_refs_pruned": integer, "merged_branches": [ { name, deleted, reason } ], "summary": { branches_found, branches_deleted } }`. The desktop app uses `prune-plan` and `prune-execute` for its confirmed cleanup.
+
+### Other commands
+
+Grove also calls `pull`, `pull-all`, `sync`, `clone`, `register`, `repair`, `prune-plan`, `prune-execute` and `removal-check` with `--json`; `src-tauri/src/types.rs` holds the matching Rust types. `grove doctor` and `grove clean` print text only and do not produce JSON.
 
 ---
 
-## Error Handling
+## Tauri integration
 
-### Error Response Format
+Grove runs the bundled CLI through `src-tauri/src/wt.rs`, which:
 
-When `--json` is enabled and an error occurs, output a structured error object to stdout (not stderr) with exit code > 0.
+- spawns the sidecar with `--json` and the command's arguments;
+- parses stdout as JSON;
+- on a non-zero exit, parses the `{ "success": false, "error": { "code", "message" } }` object into a `WtError`;
+- reports a clear error when the output is not valid JSON.
 
-**Planned Response:**
-
-```json
-{
-  "error": true,
-  "code": "BRANCH_NOT_FOUND",
-  "message": "Branch 'feature/nonexistent' does not exist",
-  "details": {
-    "repo": "example-app",
-    "branch": "feature/nonexistent",
-    "suggestion": "Did you mean 'feature/notifications'?"
-  }
-}
-```
-
-**Error Codes:**
-
-| Code | Description |
-|------|-------------|
-| `REPO_NOT_FOUND` | Repository doesn't exist |
-| `BRANCH_NOT_FOUND` | Branch doesn't exist |
-| `WORKTREE_EXISTS` | Worktree already exists for branch |
-| `WORKTREE_NOT_FOUND` | Worktree doesn't exist |
-| `PROTECTED_BRANCH` | Operation blocked on protected branch |
-| `DIRTY_WORKTREE` | Uncommitted changes prevent operation |
-| `GIT_ERROR` | Git command failed |
-| `DATABASE_ERROR` | Database operation failed |
-| `HOOK_FAILED` | Hook script returned non-zero |
-| `INVALID_INPUT` | Input validation failed |
-| `PERMISSION_DENIED` | File/directory permission issue |
-
----
-
-## Tauri Integration Guide
-
-### Recommended Architecture
-
-```text
-┌─────────────────────────────────────────────────────┐
-│                 Tauri Frontend                       │
-│          (React/Vue/Svelte + TypeScript)            │
-└─────────────────────┬───────────────────────────────┘
-                      │ IPC
-                      ▼
-┌─────────────────────────────────────────────────────┐
-│                  Tauri Backend                       │
-│                    (Rust)                            │
-│  ┌─────────────────────────────────────────────┐   │
-│  │           wt Command Executor               │   │
-│  │  - Spawns wt CLI with --json flag           │   │
-│  │  - Parses JSON responses                     │   │
-│  │  - Handles errors and timeouts              │   │
-│  └─────────────────────────────────────────────┘   │
-└─────────────────────┬───────────────────────────────┘
-                      │ Shell
-                      ▼
-┌─────────────────────────────────────────────────────┐
-│                   wt CLI                             │
-│              (This project)                          │
-└─────────────────────────────────────────────────────┘
-```
-
-### Rust Backend Example
-
-```rust
-use serde::{Deserialize, Serialize};
-use std::process::Command;
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Worktree {
-    pub path: String,
-    pub branch: String,
-    pub sha: String,
-    pub url: String,
-    pub dirty: bool,
-    pub ahead: i32,
-    pub behind: i32,
-    pub health_grade: String,
-    pub health_score: i32,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct WtError {
-    pub error: bool,
-    pub code: String,
-    pub message: String,
-}
-
-#[tauri::command]
-pub async fn list_worktrees(repo: Option<String>) -> Result<Vec<Worktree>, String> {
-    let mut cmd = Command::new("wt");
-    cmd.arg("ls").arg("--json");
-
-    if let Some(r) = repo {
-        cmd.arg(&r);
-    }
-
-    let output = cmd.output()
-        .map_err(|e| format!("Failed to execute wt: {}", e))?;
-
-    if !output.status.success() {
-        // Try to parse as error JSON
-        if let Ok(err) = serde_json::from_slice::<WtError>(&output.stdout) {
-            return Err(err.message);
-        }
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Failed to parse JSON: {}", e))
-}
-
-#[tauri::command]
-pub async fn create_worktree(repo: String, branch: String) -> Result<Worktree, String> {
-    let output = Command::new("wt")
-        .args(["add", &repo, &branch, "--json"])
-        .output()
-        .map_err(|e| format!("Failed to execute wt: {}", e))?;
-
-    if !output.status.success() {
-        if let Ok(err) = serde_json::from_slice::<WtError>(&output.stdout) {
-            return Err(err.message);
-        }
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
-
-    serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Failed to parse JSON: {}", e))
-}
-```
-
-### TypeScript Frontend Types
-
-```typescript
-interface Worktree {
-  path: string;
-  branch: string;
-  sha: string;
-  url: string;
-  dirty: boolean;
-  ahead: number;
-  behind: number;
-  mismatch: boolean;
-  health_grade: 'A' | 'B' | 'C' | 'D' | 'F';
-  health_score: number;
-}
-
-interface WorktreeStatus {
-  branch: string;
-  path: string;
-  sha: string;
-  dirty: boolean;
-  changes: number;
-  ahead: number;
-  behind: number;
-  stale: boolean;
-  age: string;
-  age_days: number;
-  merged: boolean;
-}
-
-interface Repository {
-  name: string;
-  worktrees: number;
-}
-
-interface Branch {
-  name: string;
-  type: 'local' | 'remote';
-  has_worktree: boolean;
-  worktree_path: string | null;
-  sha: string;
-  last_commit_at: string;
-}
-
-interface WtError {
-  error: true;
-  code: string;
-  message: string;
-  details?: Record<string, unknown>;
-}
-
-// Tauri IPC calls
-async function listWorktrees(repo?: string): Promise<Worktree[]> {
-  return invoke('list_worktrees', { repo });
-}
-
-async function createWorktree(repo: string, branch: string): Promise<Worktree> {
-  return invoke('create_worktree', { repo, branch });
-}
-```
-
----
-
-## Implementation Checklist
-
-### Phase 1: MVP Dashboard
-
-- [x] `wt ls --json` - List worktrees
-- [x] `wt status --json` - Worktree status
-- [x] `wt repos --json` - List repositories
-- [x] `wt add --json` - Create worktree
-- [x] `wt summary --json` - Branch comparison
-- [ ] `wt info --json` - Detailed worktree info
-- [ ] `wt recent --json` - Recent worktrees
-- [ ] `wt health --json` - Health metrics
-- [ ] Structured error responses
-
-### Phase 2: Create Worktree Flow
-
-- [ ] `wt branches --json` - List available branches (new command)
-- [ ] `wt doctor --json` - System requirements check
-
-### Phase 3: Power Features
-
-- [ ] `wt clean --json` - Cleanup analysis
-- [ ] `wt diff --json` - Diff statistics
-- [ ] `wt log --json` - Commit history
+The TypeScript types for the responses are in `src/types/wt.ts`.
 
 ---
 
 ## Versioning
 
-This API will follow semantic versioning:
-
-- **Major** (1.0 → 2.0): Breaking changes to existing schemas
-- **Minor** (1.0 → 1.1): New commands or fields added
-- **Patch** (1.0.0 → 1.0.1): Bug fixes, documentation
-
-The API version can be queried via:
-```bash
-wt --version --json
-```
-
-```json
-{
-  "version": "2.0.0",
-  "api_version": "1.0.0"
-}
-```
-
----
-
-## Appendix: JSON Utilities
-
-### `json_escape()` Function
-
-Location: `lib/07-templates.sh`
-
-Escapes special characters for safe JSON embedding:
-- Backslashes (`\` → `\\`)
-- Double quotes (`"` → `\"`)
-- Newlines → `\n`
-- Tabs → `\t`
-- Carriage returns → `\r`
-- Form feeds → `\f`
-- Backspaces → `\b`
-
-### `format_json()` Function
-
-Location: `lib/07-templates.sh`
-
-Pretty-prints JSON with optional ANSI colours:
-- Uses `jq` if available
-- Falls back to `python3 -m json.tool`
-- Manual formatting as last resort
-
-Colours (TTY only):
-- Keys: Cyan
-- Strings: Green
-- Booleans: Magenta
-- Numbers: Yellow
+The CLI version is printed by `grove version`. There is no separate API version: changes are additive, and a field that changes type is a breaking change.

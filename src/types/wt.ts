@@ -30,6 +30,7 @@ export type WtErrorCode =
   | 'PROTECTED_BRANCH'
   // System
   | 'CLI_NOT_FOUND'
+  | 'BUNDLED_CLI_MISSING'
   | 'COMMAND_FAILED'
   | 'PARSE_ERROR'
   | 'IO_ERROR'
@@ -64,22 +65,35 @@ export interface Worktree {
   url?: string;
   /** Whether the worktree has uncommitted changes */
   dirty: boolean;
-  /** Number of commits ahead of the tracking branch (null when there is no upstream) */
+  /** Commits ahead of the upstream (null = unknown: no upstream, or the comparison failed) */
   ahead: number | null;
-  /** Number of commits behind the tracking branch (null when there is no upstream) */
+  /** Commits behind the upstream (null = unknown: no upstream, or the comparison failed) */
   behind: number | null;
   /** Whether there's a branch mismatch */
   mismatch?: boolean;
+  /** Whether Git has the worktree locked (`grove lock`); removal is refused until unlocked */
+  locked?: boolean;
+  /** Why it was locked (empty when no reason was given) */
+  lock_reason?: string | null;
   /** Health grade (A, B, C, D, F) */
   health_grade?: string;
   /** Health score (0-100) */
   health_score?: number;
   /** ISO timestamp of last access (e.g., "2026-01-09T17:06:08Z") */
   lastAccessed?: string;
-  /** Whether the branch has been merged into the base branch */
-  merged?: boolean;
-  /** Whether the worktree is stale (beyond the configured threshold behind base) */
-  stale?: boolean;
+  /** Git ancestry: HEAD is contained in the base branch. null = the check failed (unknown) */
+  merged?: boolean | null;
+  /** Behind base by more than the configured threshold. null = the check failed (unknown) */
+  stale?: boolean | null;
+  /** Comparison evidence: the exact base and commits these results were computed from */
+  base_ref?: string;
+  base_sha?: string;
+  head_sha?: string;
+  /** Commits behind base_ref (null = the count failed) */
+  behind_base?: number | null;
+  behind_threshold?: number;
+  /** When the local Git comparison ran (ISO). Not a remote fetch time. */
+  checked_at?: string;
 }
 
 /**
@@ -194,6 +208,7 @@ export interface CreateWorktreeResponse {
  * Result from removing a worktree
  */
 export interface RemoveWorktreeResult {
+  ignored_archive?: string;
   /** Whether the removal succeeded */
   success: boolean;
   /** Repository name */
@@ -225,6 +240,7 @@ export interface RemoveSelectedItem {
   success: boolean;
   branch_deleted: boolean;
   message: string;
+  error_code?: string;
 }
 
 /** Summary of a batch remove (mirrors Rust RemoveSelectedSummary) */
@@ -256,6 +272,19 @@ export interface PullResult {
   commits_pulled: number;
   /** Output message from git */
   message: string;
+}
+
+/**
+ * Result from `grove lock` / `grove unlock`
+ */
+export interface WorktreeLockResult {
+  success: boolean;
+  repo: string;
+  branch: string;
+  path: string;
+  /** The worktree's lock state after the command */
+  locked: boolean;
+  lock_reason: string;
 }
 
 /**
@@ -316,6 +345,7 @@ export interface CreateWorktreeOptions {
  * Options for removing a worktree
  */
 export interface RemoveWorktreeOptions {
+  keepIgnored?: boolean;
   /** Repository name */
   repo: string;
   /** Branch name to remove */
@@ -338,6 +368,7 @@ export interface RemoveWorktreeOptions {
  * Branch information from `wt branches <repo> --json`
  */
 export interface Branch {
+  upstream_gone?: boolean;
   /** Branch name (e.g., "feature/login") */
   name: string;
   /** Branch type: "local" or "remote" */
@@ -366,6 +397,7 @@ export interface BranchesResult {
  * Issue found during health check
  */
 export interface HealthIssue {
+  path?: string;
   /** Severity: "warning" or "critical" */
   severity: Severity;
   /** Worktree branch name */
@@ -378,6 +410,7 @@ export interface HealthIssue {
  * Per-worktree health details
  */
 export interface WorktreeHealth {
+  path?: string;
   /** Branch name */
   branch: string;
   /** Health grade (A, B, C, D, F) */
@@ -410,6 +443,7 @@ export interface HealthResult {
   overall_grade: HealthGrade;
   /** Overall score (0-100) */
   overall_score: number;
+  score?: number | null;
   /** Number of worktrees */
   worktree_count: number;
   /** Summary counts */
@@ -476,6 +510,8 @@ export interface PullAllWorktree {
  * Summary of pull-all operation
  */
 export interface PullAllSummary {
+  /** Items not started because cancellation was requested */
+  cancelled?: number;
   /** Total number of worktrees */
   total: number;
   /** Number that succeeded */
@@ -679,6 +715,8 @@ export interface OperationItem {
   message?: string;
   /** ISO-8601 timestamp when this item completed (if completed) */
   completed_at?: string;
+  /** Folder the user confirmed for this item */
+  path?: string;
 }
 
 /**
@@ -947,6 +985,8 @@ export interface Config {
   database?: ConfigDatabase;
   /** URL subdomain prefix (e.g., "api" turns feature.test into api.feature.test) */
   url_subdomain?: string;
+  /** Where each effective setting came from (CLI-resolved), e.g. { HERD_ROOT: "environment" } */
+  config_sources?: Record<string, string>;
 }
 
 /**
@@ -1195,4 +1235,65 @@ export interface PrBranchInfo {
   headRefName: string;
   /** PR title */
   title: string;
+}
+
+// ============================================================================
+// Exact prune plan and removal preflight (parent integration contract)
+// ============================================================================
+
+/** Read-only plan from `get_prune_plan`; the backend keeps it immutable under plan_id */
+export interface PrunePlan {
+  plan_id: string;
+  repo: string;
+  /** Comparison ref used, e.g. "origin/main" */
+  base: string;
+  base_sha?: string;
+  checked_at?: string;
+  /** Local branches that would be deleted: merged into base, no worktree */
+  branches: { name: string; sha?: string; reason?: string }[];
+  /** Branches deliberately left alone (checked out, protected, current) */
+  skipped?: { name: string; reason: string }[];
+  /** Informational only: branch clean-up never changes worktree records */
+  stale_registrations: { path: string; reason?: string }[];
+}
+
+/** Per-branch outcome from `prune_repo_confirmed` */
+export interface PruneBranchResult {
+  name: string;
+  status: 'deleted' | 'refused' | 'skipped' | 'unknown';
+  reason?: string;
+}
+
+export interface PruneExecution {
+  repo: string;
+  base: string;
+  branches: PruneBranchResult[];
+  stale_refs_pruned: number;
+}
+
+export type CheckState = 'clear' | 'blocked' | 'unknown';
+
+/** Read-only removal preflight; rm re-runs the same gate before deleting */
+export interface RemovalPreflight {
+  repo: string;
+  branch: string;
+  path: string;
+  /** unknown is treated as blocked */
+  verdict: CheckState;
+  checked_at?: string;
+  checks: { id: string; label?: string; state: CheckState; message: string }[];
+  branch_info?: { exists: boolean; merged_into_base?: boolean | null; base?: string };
+  database?: { name?: string; will_drop: boolean };
+}
+
+/** App and bundled CLI provenance from `get_build_info` (any field may be null) */
+export interface BuildInfo {
+  appVersion: string | null;
+  appRevision: string | null;
+  cliRevision: string | null;
+  cliSha256: string | null;
+  compatibility?: string;
+  builtAt: string | null;
+  target: string | null;
+  protocol: string | null;
 }

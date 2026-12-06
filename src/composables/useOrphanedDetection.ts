@@ -10,7 +10,7 @@ import type { Worktree } from '../types'
 export interface OrphanedWorktreeInfo {
   worktree: Worktree
   repoName: string
-  isSafeToDelete: boolean
+  isCleanupCandidate: boolean
 }
 
 /**
@@ -19,7 +19,7 @@ export interface OrphanedWorktreeInfo {
  * A worktree is considered orphaned when its branch's remote tracking
  * reference has been deleted (typically after a PR merge and branch
  * cleanup on GitHub). Detection runs after background fetch by
- * comparing worktree branches against the remote branches list.
+ * checking Git’s configured upstream for each local branch.
  */
 // Module-level state — shared across all composable instances
 const orphanedBranches = ref<Set<string>>(new Set())
@@ -37,34 +37,13 @@ export function useOrphanedDetection() {
     try {
       const result = await wt.listBranches(repoName)
 
-      // Build set of remote branch names (strip "origin/" prefix)
-      const remoteBranchNames = new Set<string>()
+      const next = new Set([...orphanedBranches.value].filter(key => !key.startsWith(`${repoName}:`)))
       for (const branch of result.branches) {
-        if (branch.type === 'remote') {
-          // Remote branches come as "origin/feature/foo"
-          const name = branch.name.replace(/^origin\//, '')
-          remoteBranchNames.add(name)
+        if (branch.type === 'local' && branch.has_worktree && branch.upstream_gone) {
+          next.add(`${repoName}:${branch.name}`)
         }
       }
-
-      // Check each worktree branch
-      for (const branch of result.branches) {
-        if (branch.type !== 'local') continue
-        if (!branch.has_worktree) continue
-
-        const key = `${repoName}:${branch.name}`
-
-        // A branch is orphaned if it has no remote counterpart.
-        // Exclude special branches that are typically never orphaned.
-        const isMainBranch = ['main', 'master', 'develop', 'development'].includes(branch.name)
-        const hasRemote = remoteBranchNames.has(branch.name)
-
-        if (!isMainBranch && !hasRemote) {
-          orphanedBranches.value.add(key)
-        } else {
-          orphanedBranches.value.delete(key)
-        }
-      }
+      orphanedBranches.value = next
     } catch {
       // Non-fatal: orphan detection is supplementary
       console.debug(`[useOrphanedDetection] Failed to detect orphans for ${repoName}`)
@@ -79,10 +58,11 @@ export function useOrphanedDetection() {
   }
 
   /**
-   * Check if an orphaned worktree is safe to delete
-   * (merged into base and no uncommitted changes)
+   * Check if an orphaned worktree is a cleanup candidate
+   * (merged into base and no uncommitted changes). Only a hint: the removal
+   * checks decide whether deletion is actually safe.
    */
-  function isSafeToDelete(worktree: Worktree): boolean {
+  function isCleanupCandidate(worktree: Worktree): boolean {
     return worktree.merged === true && !worktree.dirty
   }
 
@@ -98,7 +78,7 @@ export function useOrphanedDetection() {
       .map(wt => ({
         worktree: wt,
         repoName,
-        isSafeToDelete: isSafeToDelete(wt),
+        isCleanupCandidate: isCleanupCandidate(wt),
       }))
   })
 
@@ -110,7 +90,7 @@ export function useOrphanedDetection() {
   return {
     detectOrphaned,
     isOrphaned,
-    isSafeToDelete,
+    isCleanupCandidate,
     orphanedWorktrees,
     orphanedCount,
   }

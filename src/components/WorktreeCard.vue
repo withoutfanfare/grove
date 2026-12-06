@@ -7,7 +7,7 @@
  * Includes copy actions and Quick Launch functionality (Phase 1 Quick Actions).
  * Phase 2: Added age display and status badges (MERGED, STALE, MISMATCH).
  */
-import { computed, ref, watch, onMounted } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { Worktree } from '../types'
 import StatusBadge from './StatusBadge.vue'
 import GradeBadge from './GradeBadge.vue'
@@ -15,6 +15,7 @@ import WorktreeStatusBadges from './WorktreeStatusBadges.vue'
 import WorktreeDetailsPanel from './WorktreeDetailsPanel.vue'
 import { useWorktrees, useToast, formatRelativeTime, useWorktreeDiagnostics, useOrphanedDetection, useWorktreeSelection } from '../composables'
 import { useSettingsStore } from '../stores/settings'
+import { matchesProtected } from '../composables/useWorktreeSelection'
 import { useRepoConfigStore } from '../stores/repoConfig'
 import { SKbd, SBadge, SDivider } from '@stuntrocket/ui'
 import { Dropdown, DropdownItem } from './ui'
@@ -34,7 +35,7 @@ const emit = defineEmits<{
   'toggle-select': [payload: { path: string; shift: boolean }]
 }>()
 
-const { openInEditor, openInGitClient, openInTerminal, openInBrowser, openInFinder, openAll, pullWorktree, syncWorktree, getWorktreeOperation, isWorktreeBusy } = useWorktrees()
+const { openInEditor, openInGitClient, openInTerminal, openInBrowser, openInFinder, openAll, pullWorktree, syncWorktree, setWorktreeLock, getWorktreeOperation, isWorktreeBusy } = useWorktrees()
 const { toast } = useToast()
 const diagnostics = useWorktreeDiagnostics()
 const settingsStore = useSettingsStore()
@@ -43,30 +44,29 @@ const { isOrphaned } = useOrphanedDetection()
 const selection = useWorktreeSelection()
 const isSelected = computed(() => selection.isSelected(props.worktree.path))
 const selectionActive = computed(() => selection.hasSelection.value)
-const isSelectable = computed(() => selection.isSelectable(props.worktree))
-const unselectableReason = computed(() => selection.unselectableReason(props.worktree))
+const isSelectable = computed(() => !unselectableReason.value)
+// A selected row that became unselectable must still be deselectable.
+const canToggleSelection = computed(() => isSelectable.value || isSelected.value)
+const unselectableReason = computed(() => selection.unselectableReason(props.worktree, props.repoName))
 
 function handleCheckboxClick(e: MouseEvent) {
   e.stopPropagation()
-  if (!isSelectable.value) return
+  if (!canToggleSelection.value) return
   emit('toggle-select', { path: props.worktree.path, shift: e.shiftKey })
 }
 
 // Check if git client is configured
 const hasGitClient = computed(() => settingsStore.settings.gitClient !== 'none')
 
-const baseBranch = computed(() => settingsStore.settings.defaultBaseBranch || undefined)
-const diffStats = diagnostics.getDiffStats(props.worktree.path, baseBranch.value)
+const baseBranch = computed(() => props.worktree.base_ref || settingsStore.settings.defaultBaseBranch || undefined)
+const comparisonRevision = computed(() => `${props.worktree.sha}:${props.worktree.base_sha ?? ""}`)
+const diffEntry = diagnostics.getDiffStats(() => props.worktree.path, comparisonRevision, baseBranch)
+const diffStats = computed(() => diffEntry.value?.value)
 
 // Branch protection detection
 const isProtectedBranch = computed(() => {
   const branch = props.worktree.branch
-  const patterns = repoConfigStore.effectiveConfig?.protected_branches ?? []
-  return patterns.some(pattern => {
-    if (pattern === branch) return true
-    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
-    return new RegExp(`^${escaped}$`).test(branch)
-  })
+  return matchesProtected(branch, repoConfigStore.protectedBranches[props.repoName] ?? [])
 })
 
 // Orphaned worktree detection (remote branch deleted)
@@ -79,18 +79,17 @@ const isStaleWorktree = computed(() => {
   return Date.now() - new Date(props.worktree.lastAccessed).getTime() > thresholdMs
 })
 
-onMounted(() => {
-  diagnostics.requestDiffStats(props.worktree.path, baseBranch.value)
-  if (props.worktree.dirty) {
-    diagnostics.requestDirtyDetails(props.worktree.path)
-  }
-})
+// Every list refresh delivers a new worktree object; the cache skips checks younger than its expiry.
+watch([() => props.worktree, baseBranch], () => {
+  diagnostics.requestDiffStats(props.worktree.path, comparisonRevision.value, baseBranch.value)
+  if (props.worktree.dirty) diagnostics.requestDirtyDetails(props.worktree.path)
+}, { immediate: true })
 
 // M8: Local refs for double-click prevention on git actions
 const isLocalPulling = ref(false)
 const isLocalSyncing = ref(false)
 
-const dirtyDetails = diagnostics.getDirtyDetails(props.worktree.path)
+const dirtyDetails = diagnostics.getDirtyDetails(() => props.worktree.path)
 
 // Refresh dirty details when the worktree dirty state changes
 watch(() => props.worktree.dirty, (isDirty) => {
@@ -130,18 +129,18 @@ function toggleDetails() {
 }
 
 function handleSelect() {
-  emit('select', props.worktree.branch)
+  emit('select', props.worktree.branch || props.worktree.path)
   toggleDetails()
 }
 
 // Computed properties for operation state from centralised tracking
-const operationState = computed(() => getWorktreeOperation(props.repoName, props.worktree.branch))
+const operationState = computed(() => getWorktreeOperation(props.repoName, props.worktree.branch || props.worktree.path))
 const isPulling = computed(() => operationState.value === 'pulling' || isLocalPulling.value)
 const isSyncing = computed(() => operationState.value === 'syncing' || isLocalSyncing.value)
-const isBusy = computed(() => isWorktreeBusy(props.repoName, props.worktree.branch) || isLocalPulling.value || isLocalSyncing.value)
+const isBusy = computed(() => isWorktreeBusy(props.repoName, props.worktree.branch || props.worktree.path) || isLocalPulling.value || isLocalSyncing.value)
 
 // ── Worktree Notes ───────────────────────────────────────────────────
-const noteText = computed(() => settingsStore.getWorktreeNote(props.repoName, props.worktree.branch))
+const noteText = computed(() => settingsStore.getWorktreeNote(props.repoName, props.worktree.branch || props.worktree.path))
 const isEditingNote = ref(false)
 const editNoteValue = ref('')
 
@@ -151,7 +150,7 @@ function startEditNote() {
 }
 
 function saveNote() {
-  settingsStore.setWorktreeNote(props.repoName, props.worktree.branch, editNoteValue.value)
+  settingsStore.setWorktreeNote(props.repoName, props.worktree.branch || props.worktree.path, editNoteValue.value)
   isEditingNote.value = false
 }
 
@@ -161,7 +160,7 @@ function cancelEditNote() {
 }
 
 function deleteNote() {
-  settingsStore.deleteWorktreeNote(props.repoName, props.worktree.branch)
+  settingsStore.deleteWorktreeNote(props.repoName, props.worktree.branch || props.worktree.path)
   isEditingNote.value = false
 }
 
@@ -233,20 +232,7 @@ async function handlePull() {
   isLocalPulling.value = true
 
   try {
-    const result = await pullWorktree(props.repoName, props.worktree.branch)
-    if (result) {
-      const branchName = props.worktree.branch
-      if (!result.success) {
-        // Pull failed - show the error message
-        toast.error(`${branchName}: ${result.message || 'Pull failed'}`)
-      } else if (result.conflicts) {
-        toast.warning(`${branchName}: Conflicts detected during pull`)
-      } else if (result.already_up_to_date) {
-        toast.info(`${branchName}: Already up to date`)
-      } else {
-        toast.success(`${branchName}: Pulled ${result.commits_pulled} commit${result.commits_pulled === 1 ? '' : 's'}`)
-      }
-    }
+    await pullWorktree(props.repoName, props.worktree.branch || props.worktree.path)
   } finally {
     isLocalPulling.value = false
   }
@@ -258,25 +244,28 @@ async function handleSync() {
   isLocalSyncing.value = true
 
   try {
-    const result = await syncWorktree(props.repoName, props.worktree.branch)
-    if (result) {
-      const branchName = props.worktree.branch
-      if (result.dirty) {
-        toast.warning(`${branchName}: Uncommitted changes - commit or stash first`)
-      } else if (result.conflicts) {
-        toast.error(`${branchName}: Conflicts detected during rebase`)
-      } else if (result.success) {
-        toast.success(`${branchName}: Synced with ${result.base}`)
-      } else {
-        toast.error(`${branchName}: ${result.message}`)
-      }
-    }
+    await syncWorktree(props.repoName, props.worktree.branch)
   } finally {
     isLocalSyncing.value = false
   }
 }
 
+const isLocked = computed(() => props.worktree.locked === true)
+const lockTitle = computed(() =>
+  `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it` +
+  // shortcut: Grove can only unlock by branch; drop this once grove unlock accepts a folder path.
+  (props.worktree.branch ? '.' : ` with: git worktree unlock '${props.worktree.path.replace(/'/g, `'\\''`)}'`)
+)
+
+function handleToggleLock() {
+  void setWorktreeLock(props.repoName, props.worktree.branch, !isLocked.value)
+}
+
 function handleDelete() {
+  if (isLocked.value) {
+    toast.warning(`${props.worktree.branch || props.worktree.path} is locked. Unlock it first if you really mean to delete it.`)
+    return
+  }
   emit('delete', props.worktree)
 }
 
@@ -357,21 +346,21 @@ async function handleOpenAll() {
       'card-expanded': isDetailsExpanded
     }">
     <!-- Main content row (click to toggle details) -->
-    <div class="px-3.5 py-3 flex items-center gap-3 cursor-pointer" role="button" tabindex="0"
-      @click="handleSelect" @keydown.enter.prevent="handleSelect" @keydown.space.prevent="handleSelect">
+    <div class="px-3.5 py-3 flex items-center gap-3 cursor-pointer" @click="handleSelect">
       <!-- Selection checkbox (hover-revealed, persistent once selecting) -->
       <button
         type="button"
         role="checkbox"
         data-testid="wt-select"
+        :aria-label="`${isSelected ? 'Deselect' : 'Select'} ${branchName}`"
         :aria-checked="isSelected"
-        :disabled="!isSelectable"
-        :title="unselectableReason || (isSelected ? 'Deselect' : 'Select')"
+        :disabled="!canToggleSelection"
+        :title="isSelected ? 'Deselect' : (unselectableReason || 'Select')"
         class="wt-select-checkbox flex-shrink-0"
         :class="{
           'wt-select-checkbox--visible': selectionActive,
           'wt-select-checkbox--checked': isSelected,
-          'wt-select-checkbox--disabled': !isSelectable,
+          'wt-select-checkbox--disabled': !canToggleSelection,
         }"
         @click="handleCheckboxClick"
       >
@@ -383,8 +372,11 @@ async function handleOpenAll() {
       <div class="flex-1 min-w-0">
         <!-- Branch name and metadata -->
         <div class="flex items-center gap-2">
-          <h3 class="text-text-primary text-[13px] font-semibold truncate tracking-tight" :title="branchName">
-            {{ branchName }}
+          <h3 class="truncate">
+            <button type="button" :aria-expanded="isDetailsExpanded" :title="branchName"
+              class="block truncate max-w-full text-text-primary text-[13px] font-semibold tracking-tight" @click.stop="handleSelect">
+              {{ branchName }}
+            </button>
           </h3>
 
           <!-- SHA -->
@@ -428,6 +420,18 @@ async function handleOpenAll() {
           <!-- Phase 2: Status badges (MERGED, STALE, MISMATCH) -->
           <WorktreeStatusBadges :merged="worktree.merged" :stale="worktree.stale" :mismatch="hasMismatch" />
 
+          <!-- Locked worktree badge (grove lock) -->
+          <SBadge v-if="isLocked"
+            variant="info"
+            class="!border-transparent gap-1 compact-badge"
+            data-testid="locked-badge"
+            :title="lockTitle">
+            <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+            </svg>
+            Locked
+          </SBadge>
+
           <!-- Protected branch badge -->
           <SBadge v-if="isProtectedBranch"
             variant="default"
@@ -443,19 +447,19 @@ async function handleOpenAll() {
           <SBadge v-if="isOrphanedWorktree"
             variant="warning"
             class="!border-transparent gap-1 compact-badge"
-            title="Remote branch has been deleted — this worktree may be ready for cleanup">
+            title="The configured upstream branch is missing from the last-fetched remote references.">
             <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.878 9.878L3 3m6.878 6.878l4.242 4.242M15 12a3 3 0 00-3-3m0 0l7.5 7.5" />
             </svg>
-            Orphaned
+            Upstream gone
           </SBadge>
 
           <!-- Stale worktree badge (configurable threshold) -->
           <SBadge v-if="isStaleWorktree && !worktree.stale"
             variant="warning"
             class="!border-transparent gap-1 compact-badge"
-            title="Worktree not accessed within stale threshold">
-            Stale
+            :title="`Worktree last modified more than ${settingsStore.settings.staleThresholdDays ?? 14} days ago (includes tracked and non-ignored files). Not a reason to remove it.`">
+            Idle folder
           </SBadge>
 
           <!-- Diff stats badge -->
@@ -467,6 +471,13 @@ async function handleOpenAll() {
             <span>{{ diffStats.files_changed }} file{{ diffStats.files_changed === 1 ? '' : 's' }}</span>,&#32;
             <span class="text-success">+{{ diffStats.lines_added }}</span><span class="text-text-muted">/</span><span class="text-danger">-{{ diffStats.lines_removed }}</span>
           </SBadge>
+          <SBadge v-else-if="diffEntry?.error"
+            variant="default"
+            class="compact-badge text-text-muted"
+            data-testid="diff-stats-unknown"
+            :title="`Changes against ${baseBranch || 'the base'} could not be checked: ${diffEntry.error}`">
+            Diff unknown
+          </SBadge>
 
           <span class="text-text-muted text-[11px] font-mono truncate" :title="worktree.path">
             {{ shortPath }}
@@ -474,7 +485,7 @@ async function handleOpenAll() {
 
           <!-- Phase 2: Age display -->
           <span v-if="worktree.lastAccessed" class="text-text-muted text-[11px] flex-shrink-0"
-            :title="`Last accessed: ${ageDisplay.full}`">
+            :title="`Worktree last modified: ${ageDisplay.full}`">
             {{ ageDisplay.short }}
           </span>
         </div>
@@ -628,8 +639,17 @@ async function handleOpenAll() {
             <!-- Divider -->
             <SDivider />
 
+            <!-- Lock: stops Grove deleting this worktree by mistake -->
+            <DropdownItem v-if="worktree.branch" :disabled="isBusy" @click="() => { handleToggleLock(); close() }">
+              <svg class="w-4 h-4 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path v-if="isLocked" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z" />
+                <path v-else stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+              </svg>
+              {{ isLocked ? 'Unlock Worktree' : 'Lock Worktree' }}
+            </DropdownItem>
+
             <!-- Danger zone -->
-            <DropdownItem danger :disabled="isBusy" @click="() => { handleDelete(); close() }">
+            <DropdownItem danger :disabled="isBusy || isLocked" :title="isLocked ? lockTitle : undefined" @click="() => { handleDelete(); close() }">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
               </svg>
@@ -660,7 +680,8 @@ async function handleOpenAll() {
 }
 
 /* `.card` is this component's root; reveal on hover */
-.card:hover .wt-select-checkbox {
+.card:hover .wt-select-checkbox,
+.wt-select-checkbox:focus-visible {
   opacity: 1;
 }
 

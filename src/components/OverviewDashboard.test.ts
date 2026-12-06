@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
+import { ask } from '@tauri-apps/plugin-dialog'
 import OverviewDashboard from './OverviewDashboard.vue'
 import { useWorktreeStore, useOverviewStore } from '@/stores'
 import { mockTauriInvoke, resetTauriMocks } from '@/test/setup'
@@ -31,7 +32,8 @@ const recentFixture: RecentWorktree = {
 /** Mock the Tauri commands the overview triggers on mount */
 function mockWtCommands(
   worktreesByRepo: Record<string, Worktree[] | { error: string }>,
-  recent: RecentWorktree[] = []
+  recent: RecentWorktree[] = [],
+  checksFail = true
 ) {
   mockTauriInvoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
     if (command === 'list_worktrees') {
@@ -42,8 +44,17 @@ function mockWtCommands(
       return Promise.resolve(entry ?? [])
     }
     if (command === 'get_recent_worktrees') return Promise.resolve(recent)
-    if (command === 'get_repo_health') return Promise.reject({ code: 'COMMAND_FAILED', message: 'unavailable in test' })
-    if (command === 'get_repo_disk_usage') return Promise.reject({ code: 'COMMAND_FAILED', message: 'unavailable in test' })
+    const repo = (args?.repoName as string) ?? ''
+    if (command === 'get_repo_health') {
+      return checksFail
+        ? Promise.reject({ code: 'COMMAND_FAILED', message: 'unavailable in test' })
+        : Promise.resolve({ repo, overall_grade: 'A', overall_score: 100, worktree_count: 1, summary: { healthy: 1, warning: 0, critical: 0 }, issues: [], worktrees: [] })
+    }
+    if (command === 'get_repo_disk_usage') {
+      return checksFail
+        ? Promise.reject({ code: 'COMMAND_FAILED', message: 'unavailable in test' })
+        : Promise.resolve({ repo, total_bytes: 1024, total_display: '1 KB', worktrees: [] })
+    }
     return Promise.resolve(undefined)
   })
 }
@@ -118,7 +129,7 @@ describe('OverviewDashboard', () => {
     const text = wrapper.text()
     expect(text).toContain('Needs Attention')
     expect(text).toContain('Dirty')
-    expect(text).toContain('Behind remote')
+    expect(text).toContain('Behind upstream')
     expect(text).toContain('Cleanup candidates')
     expect(text).toContain('2 repos')
     expect(text).toContain('3 worktrees')
@@ -130,12 +141,40 @@ describe('OverviewDashboard', () => {
   it('shows the all-clear state when nothing needs attention', async () => {
     const store = useWorktreeStore()
     store.setRepositories([{ name: 'demo', worktrees: 1 }])
-    mockWtCommands({ demo: [makeWorktree()] })
+    mockWtCommands({ demo: [makeWorktree()] }, [], false)
 
     const wrapper = mountOverview()
     await flushPromises()
 
     expect(wrapper.text()).toContain("Everything's tidy")
+    wrapper.unmount()
+  })
+
+  it('never claims all-clear when health or disk checks failed', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockWtCommands({ demo: [makeWorktree()] })
+
+    const wrapper = mountOverview()
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain("Everything's tidy")
+    expect(wrapper.get('[data-testid="check-failures"]').text()).toContain('unavailable in test')
+    expect(useOverviewStore().snapshots['demo'].expensiveRefreshedAt).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('lists stale-but-unmerged work under "Far behind base", not as a cleanup candidate', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockWtCommands({ demo: [makeWorktree({ branch: 'old-work', stale: true, merged: false, base_ref: 'origin/main' })] }, [], false)
+
+    const wrapper = mountOverview()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Far behind base')
+    expect(wrapper.text()).toContain('Behind origin/main beyond the stale threshold')
+    expect(wrapper.text()).not.toContain('Cleanup candidates')
     wrapper.unmount()
   })
 
@@ -168,6 +207,21 @@ describe('OverviewDashboard', () => {
     await nextTick()
 
     expect(wrapper.text()).toContain('Refreshing')
+    wrapper.unmount()
+  })
+
+  it('refreshes the affected health report and worktree list after closing Health', async () => {
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 1 }])
+    mockWtCommands({ demo: [makeWorktree()] }, [], false)
+    const wrapper = mountOverview()
+    await flushPromises()
+    wrapper.findComponent({ name: 'AttentionPanel' }).vm.$emit('open-health', 'demo')
+    await nextTick()
+    mockTauriInvoke.mockClear()
+    wrapper.findComponent({ name: 'HealthPanel' }).vm.$emit('close')
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('get_repo_health', { repoName: 'demo' })
+    expect(mockTauriInvoke).toHaveBeenCalledWith('list_worktrees', { repoName: 'demo' })
     wrapper.unmount()
   })
 
@@ -214,6 +268,14 @@ describe('OverviewDashboard', () => {
     // The Behind group should be present with its Pull all button
     const bulkBtn = wrapper.find('.attention-bulk-action')
     expect(bulkBtn.exists()).toBe(true)
+
+    vi.mocked(ask).mockResolvedValueOnce(false)
+    mockTauriInvoke.mockClear()
+    await bulkBtn.trigger('click')
+    await flushPromises()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('list_worktrees', { repoName: 'api' })
+    expect(ask).toHaveBeenCalledWith(expect.stringContaining('/repos/api/main'), expect.anything())
+    expect(mockTauriInvoke.mock.calls.some(c => c[0] === 'pull_worktree')).toBe(false)
 
     // Act: click Pull all and wait for all async work (pull + refreshRepos) to settle
     await bulkBtn.trigger('click')

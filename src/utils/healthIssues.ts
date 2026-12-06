@@ -12,6 +12,8 @@ export type HealthFindingKind =
   | 'changes'
   | 'age'
   | 'unmerged'
+  | 'behind-unknown'
+  | 'status-unknown'
   | 'merge-unknown'
   | 'untracked'
   | 'unknown';
@@ -122,9 +124,22 @@ function parseToken(token: string): HealthFinding {
       value,
       raw: token,
       title: `No commits for ${value} day${value === 1 ? '' : 's'}`,
-      explanation: "This branch looks dormant. Resume it, or remove the worktree if it's done.",
+      explanation: "No recent commits. That alone does not mean the work is finished or safe to remove.",
       scoreImpact: ageImpact(value),
       actions: [ACTIONS['view-worktree'], ACTIONS.remove],
+    };
+  }
+
+  if (token === 'behind-unknown' || token === 'status-unknown') {
+    return {
+      kind: token,
+      raw: token,
+      title: token === 'behind-unknown' ? 'Distance behind base unknown' : 'Working tree status unknown',
+      explanation: token === 'behind-unknown'
+        ? 'Git could not compare this worktree with its base branch.'
+        : 'Git could not check this worktree for uncommitted changes.',
+      scoreImpact: 0,
+      actions: [ACTIONS['view-worktree']],
     };
   }
 
@@ -145,7 +160,7 @@ function parseToken(token: string): HealthFinding {
       raw: token,
       title: 'Not merged into base',
       explanation:
-        "Work here hasn't landed in the base branch yet — expected for in-progress branches.",
+        "Git ancestry: this commit isn't contained in the base branch yet — expected for in-progress work. Squash or rebase merges also show here.",
       scoreImpact: -10,
       actions: [ACTIONS['view-worktree']],
     };

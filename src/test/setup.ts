@@ -10,6 +10,7 @@ config.global.stubs = {
 const mockTauriInvoke = vi.fn()
 const mockTauriListen = vi.fn()
 const mockTauriEmit = vi.fn()
+export const mockDragDrop = vi.fn().mockResolvedValue(() => {})
 
 // Mock @tauri-apps/api
 vi.mock('@tauri-apps/api/core', () => ({
@@ -50,6 +51,7 @@ vi.mock('@tauri-apps/plugin-notification', () => ({
 // Mock @tauri-apps/api/window
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: vi.fn().mockReturnValue({
+    onDragDropEvent: mockDragDrop,
     isFocused: vi.fn().mockResolvedValue(true),
   }),
 }))

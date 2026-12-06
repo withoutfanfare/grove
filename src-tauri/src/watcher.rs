@@ -93,6 +93,7 @@ pub fn start_watching(
                     let paths: Vec<String> = events
                         .iter()
                         .filter(|e| e.kind == DebouncedEventKind::Any)
+                        .filter(|e| git_change_type(&e.path).is_some())
                         .filter_map(|e| e.path.to_str().map(String::from))
                         .take(MAX_EVENT_PATHS)
                         .collect();
@@ -135,7 +136,7 @@ pub fn start_watching(
                 continue;
             }
 
-            let mode = if target.is_dir() {
+            let mode = if target.ends_with("refs") {
                 RecursiveMode::Recursive
             } else {
                 RecursiveMode::NonRecursive
@@ -263,10 +264,9 @@ fn collect_watch_targets(worktree_path: &Path) -> Option<Vec<PathBuf>> {
 
     Some(
         [
-            git_dir.join("HEAD"),
-            git_dir.join("index"),
-            common_dir.join("FETCH_HEAD"),
-            common_dir.join("refs").join("heads"),
+            git_dir,
+            common_dir.clone(),
+            common_dir.join("refs"),
         ]
         .into_iter()
         .filter(|target| target.exists())
@@ -276,22 +276,18 @@ fn collect_watch_targets(worktree_path: &Path) -> Option<Vec<PathBuf>> {
 
 /// Determine the type of change from the affected paths.
 fn determine_change_type(paths: &[String]) -> String {
-    for path in paths {
-        // Check for FETCH_HEAD before HEAD since FETCH_HEAD contains "HEAD"
-        if path.contains("FETCH_HEAD") {
-            return "fetch".to_string();
-        }
-        if path.contains("HEAD") {
-            return "head".to_string();
-        }
-        if path.contains("index") {
-            return "index".to_string();
-        }
-        if path.contains("refs/heads") {
-            return "refs".to_string();
-        }
+    paths.iter().find_map(|path| git_change_type(Path::new(path))).unwrap_or("unknown").to_owned()
+}
+
+fn git_change_type(path: &Path) -> Option<&'static str> {
+    match path.file_name()?.to_str()? {
+        "FETCH_HEAD" => Some("fetch"),
+        "HEAD" => Some("head"),
+        "index" => Some("index"),
+        "packed-refs" => Some("refs"),
+        _ if path.ancestors().any(|p| p.ends_with("refs/heads") || p.ends_with("refs/remotes")) => Some("refs"),
+        _ => None,
     }
-    "unknown".to_string()
 }
 
 #[cfg(test)]
@@ -424,10 +420,15 @@ mod tests {
         let git_dir = git_dir.canonicalize().unwrap();
         let refs_heads = refs_heads.canonicalize().unwrap();
         let targets = collect_watch_targets(&worktree).unwrap();
-        assert!(targets.contains(&git_dir.join("HEAD")));
-        assert!(targets.contains(&git_dir.join("index")));
-        assert!(targets.contains(&common_dir.join("FETCH_HEAD")));
-        assert!(targets.contains(&refs_heads));
+        let covered = |path: &Path| targets.iter().any(|target|
+            path == target || path.parent() == Some(target) || (target.ends_with("refs") && path.starts_with(target)));
+        for path in [git_dir.join("FETCH_HEAD"), common_dir.join("packed-refs"), common_dir.join("refs/remotes/origin/topic")] {
+            assert!(covered(&path), "not watched: {}", path.display());
+        }
+        assert!(covered(&git_dir.join("HEAD")));
+        assert!(covered(&git_dir.join("index")));
+        assert!(covered(&common_dir.join("FETCH_HEAD")));
+        assert!(covered(&refs_heads));
 
         fs::remove_dir_all(root).unwrap();
     }

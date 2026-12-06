@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tauri::Emitter;
@@ -20,10 +19,9 @@ use uuid::Uuid;
 use crate::operation_state;
 use crate::types::{
     BranchesResult, CloneResult, CreateWorktreeResult, HealthResult, OperationProgressEvent,
-    OperationState, OperationStatus, PersistentOperationType, PruneResult, PruneSummary,
-    PrunedBranch, PullAllResult, PullAllSummary, PullAllWorktree, PullResult, RecentWorktree,
+    OperationState, OperationStatus, PersistentOperationType, PruneResult, PullAllResult, PullAllSummary, PullAllWorktree, PullResult, RecentWorktree,
     RemoveSelectedItem, RemoveSelectedResult, RemoveSelectedSummary, RemoveWorktreeResult,
-    RepairResult, Repository, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WtError,
+    RepairResult, Repository, ServicesStatusResult, SyncResult, UnlockResult, Worktree, WorktreeLockResult, WtError,
     WtResult,
 };
 
@@ -53,14 +51,9 @@ struct CliError {
 // Constants (M4)
 // ============================================================================
 
-/// Default number of threads for parallel operations like pull-all.
-///
-/// Uses the system's available parallelism (CPU cores) capped at 8 to balance
-/// performance against resource usage and git lock contention.
-fn default_thread_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4)
+// Each pull updates remote-tracking refs in the same bare repository.
+fn map_pull_targets<T, R>(items: &[T], pull: impl FnMut((usize, &T)) -> R) -> Vec<R> {
+    items.iter().enumerate().map(pull).collect()
 }
 
 /// Maximum allowed count for recent worktrees query.
@@ -237,26 +230,18 @@ pub struct CancellationToken {
 }
 
 impl CancellationToken {
-    /// Create a new cancellation token and register it
-    pub fn new() -> Self {
-        let id = Uuid::new_v4().to_string();
+    pub(crate) fn single() -> WtResult<Self> {
+        Self::identified(&Uuid::new_v4().to_string())
+    }
+
+    fn identified(id: &str) -> WtResult<Self> {
+        Uuid::parse_str(id).map_err(|_| WtError::new("INVALID_OPERATION_ID", "Operation ID must be a UUID"))?;
+        let mut active = ACTIVE_OPERATION_ID.lock().unwrap_or_else(|e| e.into_inner());
+        if active.is_some() { return Err(WtError::new("OPERATION_BUSY", "Another worktree operation is running")); }
         let cancelled = Arc::new(AtomicBool::new(false));
-
-        // Register the token
-        if let Ok(mut tokens) = OPERATION_TOKENS.lock() {
-            tokens.insert(id.clone(), Arc::clone(&cancelled));
-        } else if let Err(e) = OPERATION_TOKENS.lock() {
-            // Recover from poisoned mutex
-            let mut tokens = e.into_inner();
-            tokens.insert(id.clone(), Arc::clone(&cancelled));
-        }
-
-        // Set as active operation
-        if let Ok(mut active) = ACTIVE_OPERATION_ID.lock() {
-            *active = Some(id.clone());
-        }
-
-        Self { id, cancelled }
+        OPERATION_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), cancelled.clone());
+        *active = Some(id.to_string());
+        Ok(Self { id: id.to_string(), cancelled })
     }
 
     /// Check if this operation has been cancelled
@@ -279,6 +264,8 @@ impl CancellationToken {
 
 impl Drop for CancellationToken {
     fn drop(&mut self) {
+        // The registry owns one reference; only the last operation owner unregisters.
+        if Arc::strong_count(&self.cancelled) != 2 { return; }
         // Clean up the token from the registry (recover from poisoned mutex)
         match OPERATION_TOKENS.lock() {
             Ok(mut tokens) => { tokens.remove(&self.id); }
@@ -302,31 +289,6 @@ impl Drop for CancellationToken {
     }
 }
 
-impl Default for CancellationToken {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Request cancellation of the currently active operation.
-/// This is called from the frontend when user clicks cancel.
-pub fn request_cancel() {
-    let active_id = match ACTIVE_OPERATION_ID.lock() {
-        Ok(active) => active.clone(),
-        Err(e) => e.into_inner().clone(),
-    };
-
-    if let Some(id) = active_id {
-        let tokens = match OPERATION_TOKENS.lock() {
-            Ok(t) => t,
-            Err(e) => e.into_inner(),
-        };
-        if let Some(token) = tokens.get(&id) {
-            token.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
 /// Request cancellation of a specific operation by ID.
 #[allow(dead_code)]
 pub fn request_cancel_by_id(operation_id: &str) {
@@ -343,7 +305,7 @@ pub fn request_cancel_by_id(operation_id: &str) {
 ///
 /// Only allows alphanumeric characters, hyphens, underscores, and dots.
 /// Prevents names starting with - or . to avoid flag injection.
-fn validate_repo_name(name: &str) -> WtResult<()> {
+pub(crate) fn validate_repo_name(name: &str) -> WtResult<()> {
     if name.is_empty() {
         return Err(WtError::new(
             "INVALID_INPUT",
@@ -381,34 +343,19 @@ fn validate_repo_name(name: &str) -> WtResult<()> {
     Ok(())
 }
 
-/// Execute a grove CLI command and return stdout.
-///
-/// Uses Tauri's sidecar API to execute the bundled grove binary.
-///
-/// # Memory Buffering Behaviour (H5)
-///
-/// This function buffers the entire command output in memory before returning.
-/// For typical wt operations, output is small (a few KB of JSON). However, for
-/// operations listing many worktrees or branches, output could grow larger.
-///
-/// Known limitations:
-/// - Very large outputs (>10MB) may cause increased memory usage
-/// - No streaming support - entire output must complete before processing
-/// - Progress events use a separate mechanism (emit_progress) for real-time feedback
-///
-/// # Timeout Behaviour (M5)
-///
-/// Commands are wrapped in a 5-minute timeout via `tokio::time::timeout`.
-/// This prevents indefinite hangs for long-running CLI operations.
-/// Users can still cancel multi-item operations from the frontend, which
-/// signals the operation token checked between parallel items.
-///
-/// For operations requiring real-time progress, use the `*_with_progress` variants
-/// which emit events as work completes rather than buffering results.
-/// Sidecar command timeout (5 minutes).
+/// Bound observations to five minutes. Lifecycle hooks and database backups can take longer.
 const SIDECAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-fn execute_wt(app: &tauri::AppHandle, args: &[&str]) -> WtResult<String> {
+fn sidecar_timeout(args: &[&str]) -> std::time::Duration {
+    match args.first().copied() {
+        Some("removal-check") => std::time::Duration::from_secs(60),
+        Some("add" | "clone" | "rm" | "pull" | "pull-all" | "sync" | "prune" | "prune-execute" | "repair" | "register") =>
+            std::time::Duration::from_secs(2 * 60 * 60),
+        _ => SIDECAR_TIMEOUT,
+    }
+}
+
+pub(crate) fn execute_wt(app: &tauri::AppHandle, args: &[&str]) -> WtResult<String> {
     log::debug!("Executing sidecar: grove {}", args.join(" "));
 
     // Get the sidecar command for the bundled grove binary
@@ -420,27 +367,7 @@ fn execute_wt(app: &tauri::AppHandle, args: &[&str]) -> WtResult<String> {
         )
     })?;
     // Execute with timeout to prevent indefinite hangs
-    // Use a scoped thread to avoid "Cannot start a runtime from within a runtime"
-    // panics when called from spawn_blocking (which retains tokio runtime context)
-    let rt_handle = tauri::async_runtime::handle();
-    let output = std::thread::scope(|s| {
-        s.spawn(|| {
-            rt_handle.block_on(async {
-                tokio::time::timeout(SIDECAR_TIMEOUT, sidecar.args(args).output()).await
-            })
-        }).join().expect("sidecar thread panicked")
-    })
-    .map_err(|_| WtError::new("TIMEOUT", "Command timed out after 5 minutes"))?
-    .map_err(|e| {
-            let error_str = e.to_string();
-            if error_str.contains("not found") || error_str.contains("No such file") {
-                WtError::cli_not_found()
-            } else {
-                // H6: Sanitise error messages before returning to frontend
-                let sanitised = sanitise_error_message(&format!("Failed to execute grove: {}", e));
-                WtError::new("IO_ERROR", sanitised)
-            }
-        })?;
+    let output = crate::process_runner::run(sidecar.args(args).into(), sidecar_timeout(args), MAX_OUTPUT_SIZE)?;
 
     // H5: Check output size before processing to prevent memory exhaustion
     let total_output_size = output.stdout.len() + output.stderr.len();
@@ -457,38 +384,8 @@ fn execute_wt(app: &tauri::AppHandle, args: &[&str]) -> WtResult<String> {
     // Check exit status - sidecar uses code() method
     let success = output.status.code().map(|c| c == 0).unwrap_or(false);
 
-    if !success {
-        log::warn!("Sidecar command failed (exit code {:?})", output.status.code());
-
-        // First, try to parse structured JSON error from stdout
-        // The CLI outputs: {"success": false, "error": {"code": "...", "message": "..."}}
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        if let Ok(cli_error) = extract_json_object::<CliErrorResponse>(&stdout_str) {
-            // H6: Sanitise error messages before returning to frontend
-            let sanitised = sanitise_error_message(&cli_error.error.message);
-            log::warn!("CLI error [{}]: {}", cli_error.error.code, sanitised);
-            return Err(WtError::new(&cli_error.error.code, sanitised));
-        }
-
-        // Fall back to stderr parsing if no structured JSON error in stdout
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Filter out progress messages (lines starting with arrow or containing "...")
-        let error_lines: Vec<&str> = stderr
-            .lines()
-            .filter(|line| {
-                !line.starts_with('→') && !line.starts_with("  →") && !line.contains("...")
-            })
-            .collect();
-
-        let error_msg = if error_lines.is_empty() {
-            stderr.to_string()
-        } else {
-            error_lines.join("\n")
-        };
-
-        // H6: Sanitise error messages before returning to frontend
-        let sanitised = sanitise_error_message(error_msg.trim());
-        return Err(WtError::command_failed(sanitised));
+    if let Some(error) = command_output_error(success, &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr)) {
+        return Err(error);
     }
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -511,6 +408,19 @@ fn structured_cli_error(stdout: &str) -> Option<WtError> {
     ))
 }
 
+// Preserve all diagnostic lines: progress-looking text may contain the failure.
+fn command_output_error(success: bool, stdout: &str, stderr: &str) -> Option<WtError> {
+    if let Some(error) = structured_cli_error(stdout) {
+        return Some(error);
+    }
+    if success {
+        return None;
+    }
+    let diagnostic = if stderr.trim().is_empty() { stdout } else { stderr };
+    let message = if diagnostic.trim().is_empty() { "CLI command failed without diagnostic output" } else { diagnostic.trim() };
+    Some(WtError::command_failed(sanitise_error_message(&strip_ansi(message))))
+}
+
 /// Execute a grove CLI command and return both stdout and stderr on success.
 ///
 /// Unlike `execute_wt` which discards stderr on success, this variant returns
@@ -524,26 +434,7 @@ fn execute_wt_with_stderr(app: &tauri::AppHandle, args: &[&str]) -> WtResult<(St
         )
     })?;
 
-    let rt_handle = tauri::async_runtime::handle();
-    let output = std::thread::scope(|s| {
-        s.spawn(|| {
-            rt_handle.block_on(async {
-                tokio::time::timeout(SIDECAR_TIMEOUT, sidecar.args(args).output()).await
-            })
-        })
-        .join()
-        .expect("sidecar thread panicked")
-    })
-    .map_err(|_| WtError::new("TIMEOUT", "Command timed out after 5 minutes"))?
-    .map_err(|e| {
-        let error_str = e.to_string();
-        if error_str.contains("not found") || error_str.contains("No such file") {
-            WtError::cli_not_found()
-        } else {
-            let sanitised = sanitise_error_message(&format!("Failed to execute grove: {}", e));
-            WtError::new("IO_ERROR", sanitised)
-        }
-    })?;
+    let output = crate::process_runner::run(sidecar.args(args).into(), sidecar_timeout(args), MAX_OUTPUT_SIZE)?;
 
     let total_output_size = output.stdout.len() + output.stderr.len();
     if total_output_size > MAX_OUTPUT_SIZE {
@@ -558,32 +449,8 @@ fn execute_wt_with_stderr(app: &tauri::AppHandle, args: &[&str]) -> WtResult<(St
 
     let success = output.status.code().map(|c| c == 0).unwrap_or(false);
 
-    if !success {
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        if let Some(err) =
-            structured_cli_error(&stdout_str)
-        {
-            return Err(err);
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let error_lines: Vec<&str> = stderr
-            .lines()
-            .filter(|line| {
-                !line.starts_with('\u{2192}')
-                    && !line.starts_with("  \u{2192}")
-                    && !line.contains("...")
-            })
-            .collect();
-
-        let error_msg = if error_lines.is_empty() {
-            stderr.to_string()
-        } else {
-            error_lines.join("\n")
-        };
-
-        let sanitised = sanitise_error_message(error_msg.trim());
-        return Err(WtError::command_failed(sanitised));
+    if let Some(error) = command_output_error(success, &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr)) {
+        return Err(error);
     }
 
     let stdout_str = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -730,26 +597,7 @@ fn execute_wt_json_result<T: serde::de::DeserializeOwned>(
     })?;
 
     // Execute with timeout to prevent indefinite hangs
-    // Use a scoped thread to avoid "Cannot start a runtime from within a runtime"
-    // panics when called from spawn_blocking (which retains tokio runtime context)
-    let rt_handle = tauri::async_runtime::handle();
-    let output = std::thread::scope(|s| {
-        s.spawn(|| {
-            rt_handle.block_on(async {
-                tokio::time::timeout(SIDECAR_TIMEOUT, sidecar.args(args).output()).await
-            })
-        }).join().expect("sidecar thread panicked")
-    })
-    .map_err(|_| WtError::new("TIMEOUT", "Command timed out after 5 minutes"))?
-    .map_err(|e| {
-            let error_str = e.to_string();
-            if error_str.contains("not found") || error_str.contains("No such file") {
-                WtError::cli_not_found()
-            } else {
-                let sanitised = sanitise_error_message(&format!("Failed to execute grove: {}", e));
-                WtError::new("IO_ERROR", sanitised)
-            }
-        })?;
+    let output = crate::process_runner::run(sidecar.args(args).into(), sidecar_timeout(args), MAX_OUTPUT_SIZE)?;
 
     let total_output_size = output.stdout.len() + output.stderr.len();
     if total_output_size > MAX_OUTPUT_SIZE {
@@ -777,31 +625,8 @@ fn execute_wt_json_result<T: serde::de::DeserializeOwned>(
     // Check exit status - sidecar uses code() method
     let success = output.status.code().map(|c| c == 0).unwrap_or(false);
 
-    // No valid JSON of type T in stdout - check for structured error response
-    if !success {
-        // Try to parse as a structured CLI error response first
-        if let Ok(cli_error) = extract_json_object::<CliErrorResponse>(&stdout_str) {
-            let sanitised = sanitise_error_message(&cli_error.error.message);
-            return Err(WtError::new(&cli_error.error.code, sanitised));
-        }
-
-        // Fall back to stderr parsing
-        let stderr_str = String::from_utf8_lossy(&output.stderr);
-        let error_lines: Vec<&str> = stderr_str
-            .lines()
-            .filter(|line| {
-                !line.starts_with('→') && !line.starts_with("  →") && !line.contains("...")
-            })
-            .collect();
-
-        let error_msg = if error_lines.is_empty() {
-            stderr_str.to_string()
-        } else {
-            error_lines.join("\n")
-        };
-
-        let sanitised = sanitise_error_message(error_msg.trim());
-        return Err(WtError::command_failed(sanitised));
+    if let Some(error) = command_output_error(success, &stdout_str, &String::from_utf8_lossy(&output.stderr)) {
+        return Err(error);
     }
 
     // Exit was success but no JSON - parsing error
@@ -832,43 +657,44 @@ pub fn get_worktrees(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Vec<Wo
     extract_json_array(&output)
 }
 
-/// Get status of worktrees in a repository
-///
-/// Note: This runs `grove ls <repo> --json` as status is provided in the ls output.
-pub fn get_worktree_status(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Vec<Worktree>> {
-    // Status information is included in ls --json output
-    get_worktrees(app, repo_name)
-}
-
 /// Check if the grove CLI is available
 ///
 /// Uses Tauri's sidecar API to check if the bundled grove binary is accessible.
-pub fn is_wt_available(app: &tauri::AppHandle) -> bool {
-    let sidecar = match app.shell().sidecar("grove") {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-
-    let rt_handle = tauri::async_runtime::handle();
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            rt_handle.block_on(async { sidecar.args(["--version"]).output().await })
-        }).join().expect("sidecar thread panicked")
-    })
-        .map(|output| output.status.code().map(|c| c == 0).unwrap_or(false))
-        .unwrap_or(false)
+pub fn is_wt_available(app: &tauri::AppHandle) -> WtResult<bool> {
+    get_version(app).map(|_| true)
 }
 
-/// Get the wt CLI version
+/// Probe the bundled executable. A PATH installation is never consulted.
+fn probe_bundled_cli(mut command: std::process::Command) -> WtResult<String> {
+    let path = std::path::Path::new(command.get_program());
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => (),
+        Ok(_) => return Err(WtError::new("BUNDLED_CLI_MISSING", "The bundled CLI resource is not an executable file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(WtError::new("BUNDLED_CLI_MISSING", "The bundled CLI resource is missing from the app")),
+        Err(error) => return Err(WtError::new("IO_ERROR", format!("Cannot inspect the bundled CLI: {}", error))),
+    }
+    command.arg("--version");
+    let output = crate::process_runner::run(command, SIDECAR_TIMEOUT, MAX_OUTPUT_SIZE)?;
+    if let Some(error) = command_output_error(output.status.success(), &String::from_utf8_lossy(&output.stdout), &String::from_utf8_lossy(&output.stderr)) {
+        return Err(WtError::new(error.code, format!("Bundled CLI version check exited with {}: {}", output.status, error.message)));
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !version.starts_with("grove version ") {
+        return Err(WtError::new("CLI_VERSION_INVALID", "The bundled CLI returned an unexpected version response"));
+    }
+    Ok(version)
+}
+
+/// Get the version of Grove's own sidecar, preserving the real startup reason.
 pub fn get_version(app: &tauri::AppHandle) -> WtResult<String> {
-    let output = execute_wt(app, &["--version"])?;
-    Ok(output.trim().to_string())
+    let sidecar = app.shell().sidecar("grove").map_err(|error| WtError::new("SIDECAR_ERROR", format!("Cannot resolve the bundled CLI: {}", error)))?;
+    probe_bundled_cli(sidecar.into())
 }
 
 /// The `grove rm` argument for a removal target: a branch name, or for a
 /// detached worktree (which has no branch) its absolute folder, as `--path=`.
 /// Git forbids branch names starting with '/', so the two cannot be confused.
-fn removal_target_arg(target: &str) -> WtResult<String> {
+pub(crate) fn removal_target_arg(target: &str) -> WtResult<String> {
     if target.starts_with('/') {
         if target.split('/').any(|c| c == "..") || target.chars().any(|c| c.is_control()) {
             return Err(WtError::new(
@@ -887,6 +713,17 @@ fn removal_target_arg(target: &str) -> WtResult<String> {
 /// Similar to repo name validation but also allows forward slashes for
 /// feature branches like `feature/my-feature`.
 fn validate_branch_name(name: &str) -> WtResult<()> {
+    validate_start_point(name)?;
+    if name.ends_with('.') || name.split('/').any(|segment|
+        segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") || matches!(segment, "HEAD" | "refs")) {
+        return Err(WtError::new("INVALID_INPUT", "Branch name is not a valid Grove branch"));
+    }
+    Ok(())
+}
+
+/// A base for a new branch: any safe ref, so `HEAD`, `origin/HEAD` and
+/// `refs/tags/v1.0` stay allowed (the CLI validates the ref itself).
+fn validate_start_point(name: &str) -> WtResult<()> {
     if name.is_empty() {
         return Err(WtError::new("INVALID_INPUT", "Branch name cannot be empty"));
     }
@@ -894,7 +731,7 @@ fn validate_branch_name(name: &str) -> WtResult<()> {
     // Allow alphanumeric, hyphens, underscores, dots, and forward slashes
     if !name
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '/')
     {
         return Err(WtError::new(
             "INVALID_INPUT",
@@ -910,15 +747,35 @@ fn validate_branch_name(name: &str) -> WtResult<()> {
         ));
     }
 
-    // Prevent hidden directory traversal
-    if name.starts_with('.') || name.contains("..") {
-        return Err(WtError::new(
-            "INVALID_INPUT",
-            "Branch name cannot start with a dot or contain '..'",
-        ));
+    if name.contains("..") {
+        return Err(WtError::new("INVALID_INPUT", "Branch name cannot contain '..'"));
     }
 
     Ok(())
+}
+
+fn add_args<'a>(repo_name: &'a str, branch: &'a str, base: Option<&'a str>, template: Option<&'a str>, force: bool) -> Vec<&'a str> {
+    let mut args = vec!["add"];
+
+    if force {
+        args.push("-f");
+    }
+
+    args.push(repo_name);
+    args.push(branch);
+
+    if let Some(b) = base {
+        args.push(b);
+    }
+
+    args.push("--json");
+
+    if let Some(t) = template {
+        args.push("-t");
+        args.push(t);
+    }
+
+    args
 }
 
 /// Create a new worktree
@@ -936,31 +793,13 @@ pub fn create_worktree(
     validate_branch_name(branch)?;
 
     if let Some(b) = base {
-        validate_branch_name(b)?;
+        validate_start_point(b)?;
     }
     if let Some(t) = template {
         validate_repo_name(t)?; // Template names use same validation as repos
     }
 
-    let mut args = vec!["add"];
-
-    if force {
-        args.push("-f");
-    }
-
-    args.push(repo_name);
-    args.push(branch);
-
-    if let Some(b) = base {
-        args.push(b);
-    }
-
-    args.push("--json");
-
-    if let Some(t) = template {
-        args.push("--template");
-        args.push(t);
-    }
+    let args = add_args(repo_name, branch, base, template, force);
 
     let (stdout, stderr) = execute_wt_with_stderr(app, &args)?;
 
@@ -986,15 +825,19 @@ pub fn remove_worktree(
     delete_branch: bool,
     drop_db: bool,
     skip_backup: bool,
+    keep_ignored: bool,
     force: bool,
 ) -> WtResult<crate::types::RemoveWorktreeResponse> {
     validate_repo_name(repo_name)?;
     let target = removal_target_arg(branch)?;
 
     let mut args = vec!["rm"];
+    if keep_ignored {
+        args.push("--keep-ignored");
+    }
 
     if force {
-        args.push("-f");
+        args.push("--allow-protected");
     }
     if delete_branch {
         args.push("--delete-branch");
@@ -1029,15 +872,51 @@ pub fn remove_worktree(
 /// Uses execute_wt_json_result to handle non-zero exit codes gracefully,
 /// since `wt pull` returns valid JSON with success=false on failures like
 /// dirty worktrees or merge conflicts.
+pub(crate) fn pull_target_label(worktree: &Worktree) -> String {
+    if worktree.branch.trim().is_empty() {
+        worktree.path.clone()
+    } else {
+        worktree.branch.clone()
+    }
+}
+
+fn resolve_pull_branch<'a>(worktrees: &'a [Worktree], target: &str) -> WtResult<&'a str> {
+    let worktree = worktrees.iter()
+        .find(|wt| wt.path == target || (!target.trim().is_empty() && wt.branch == target))
+        .ok_or_else(|| WtError::new("INVALID_INPUT", format!("Pull target no longer exists: {}", if target.is_empty() { "(missing target)" } else { target })))?;
+    if worktree.branch.trim().is_empty() {
+        return Err(WtError::new("INVALID_INPUT", format!("Cannot pull {}: detached HEAD has no branch", worktree.path)));
+    }
+    if worktree.sha.is_empty() || worktree.sha.chars().all(|c| c == '0') {
+        return Err(WtError::new("INVALID_INPUT", format!("Cannot pull {}: branch has no commit (unborn HEAD)", worktree.path)));
+    }
+    validate_branch_name(&worktree.branch)?;
+    Ok(&worktree.branch)
+}
+
+/// A confirmed pull target is a label and the folder the user saw it in;
+/// pulling a branch that has since moved would update an unconfirmed checkout.
+fn confirmed_pull_branch<'a>(worktrees: &'a [Worktree], label: &str, path: &str) -> WtResult<&'a str> {
+    let worktree = worktrees.iter()
+        .find(|wt| wt.path == path && pull_target_label(wt) == label)
+        .ok_or_else(|| WtError::new("TARGETS_CHANGED", format!("{} is no longer checked out at {}. Refresh and confirm the pull again.", label, path)))?;
+    resolve_pull_branch(std::slice::from_ref(worktree), label)
+}
+
 pub fn pull_worktree(
     app: &tauri::AppHandle,
     repo_name: &str,
     branch: &str,
 ) -> WtResult<PullResult> {
     validate_repo_name(repo_name)?;
-    validate_branch_name(branch)?;
-
-    execute_wt_json_result(app, &["pull", repo_name, branch, "--json"])
+    let resolved = if branch.starts_with('/') {
+        let worktrees = get_worktrees(app, repo_name)?;
+        resolve_pull_branch(&worktrees, branch)?.to_string()
+    } else {
+        validate_branch_name(branch)?;
+        branch.to_string()
+    };
+    execute_wt_json_result(app, &["pull", repo_name, &resolved, "--json"])
 }
 
 /// Batch progress must use the CLI's result, not merely successful JSON parsing.
@@ -1132,9 +1011,14 @@ pub fn get_branches(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Branche
 pub fn get_health(app: &tauri::AppHandle, repo_name: &str) -> WtResult<HealthResult> {
     validate_repo_name(repo_name)?;
     let output = execute_wt(app, &["health", repo_name, "--json"])?;
+    parse_health(&output)
+}
 
-    // H1: Use robust JSON extraction to handle debug output mixed with JSON
-    extract_json_object(&output)
+fn parse_health(output: &str) -> WtResult<HealthResult> {
+    let mut health: HealthResult = extract_json_object(output)?;
+    health.score = (health.overall_grade != crate::types::HealthGrade::Unknown)
+        .then(|| health.score.unwrap_or(health.overall_score));
+    Ok(health)
 }
 
 /// Get service status for all registered apps
@@ -1189,7 +1073,7 @@ pub fn switch_service_worktree(
 /// Executes `wt prune <repo> --json` and parses the output.
 /// Use force=true to delete merged branches.
 ///
-/// Note: Prefer `prune_with_progress()` for UI operations that need progress feedback.
+/// Desktop cleanup is handled by the confirmed prune plan.
 #[allow(dead_code)]
 pub fn prune_repo(app: &tauri::AppHandle, repo_name: &str, force: bool) -> WtResult<PruneResult> {
     validate_repo_name(repo_name)?;
@@ -1211,7 +1095,7 @@ pub fn prune_repo(app: &tauri::AppHandle, repo_name: &str, force: bool) -> WtRes
 ///
 /// Executes `wt pull-all <repo> --json` and parses the output.
 ///
-/// Note: Prefer `pull_all_with_progress()` for UI operations that need progress feedback.
+/// Note: Prefer `pull_all_with_progress_identified()` for UI operations that need progress feedback.
 #[allow(dead_code)]
 pub fn pull_all(app: &tauri::AppHandle, repo_name: &str) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
@@ -1252,6 +1136,7 @@ fn emit_progress(
     }
 
     let event = OperationProgressEvent {
+        operation_id: ACTIVE_OPERATION_ID.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default(),
         operation: operation.to_string(),
         current,
         total,
@@ -1264,26 +1149,26 @@ fn emit_progress(
     }
 }
 
-/// Pull selected worktrees with progress events (parallel execution)
+/// Pull selected worktrees with progress events
 ///
-/// Pulls only the specified worktrees in parallel (up to 4 concurrent) and emits
+/// Pulls only the specified worktrees in order and emits
 /// progress events for each one. Supports cancellation via per-operation cancellation
 /// tokens. Used for retry functionality where only failed items need to be re-pulled.
 /// Returns aggregated results matching `PullAllResult` structure.
-pub fn pull_selected_with_progress(
-    repo_name: &str,
+pub fn pull_selected_with_progress_identified(repo_name: &str,
     branches: Vec<String>,
-    app: &tauri::AppHandle,
-) -> WtResult<PullAllResult> {
+    paths: Vec<String>,
+    app: &tauri::AppHandle, operation_id: &str) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
-
-    // Validate all branch names
-    for branch in &branches {
-        validate_branch_name(branch)?;
+    if paths.len() != branches.len() {
+        return Err(WtError::new("INVALID_INPUT", "Each pull target needs its worktree path"));
     }
 
+    // Resolve each target independently so one unavailable worktree does not
+    // prevent the rest of the batch from producing terminal results.
+
     // Create a cancellation token for this specific operation
-    let cancel_token = CancellationToken::new();
+    let cancel_token = CancellationToken::identified(operation_id)?;
 
     let total = branches.len() as u32;
 
@@ -1301,6 +1186,8 @@ pub fn pull_selected_with_progress(
         });
     }
 
+    let worktrees = get_worktrees(app, repo_name)?;
+
     // Emit initial "pending" status for all selected branches
     for (i, branch) in branches.iter().enumerate() {
         emit_progress(
@@ -1314,95 +1201,76 @@ pub fn pull_selected_with_progress(
         );
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(default_thread_count())
-        .build()
-        .map_err(|e| {
-            eprintln!("[wt] Failed to create thread pool: {}", e);
-            WtError::new(
-                "THREAD_POOL_ERROR",
-                format!("Failed to create thread pool: {}", e),
-            )
-        })?;
 
-    // Clone values for parallel closure
-    let cancel_token_ref = cancel_token.clone();
-    let repo_name_owned = repo_name.to_string();
+    let results: Vec<PullAllWorktree> = map_pull_targets(&branches, |(i, branch)| {
+        let current = (i + 1) as u32;
 
-    // Execute pulls in parallel
-    let results: Vec<PullAllWorktree> = pool.install(|| {
-        branches
-            .par_iter()
-            .enumerate()
-            .map(|(i, branch)| {
-                let current = (i + 1) as u32;
+        // Check for cancellation before starting
+        if cancel_token.is_cancelled() {
+            emit_progress(
+                app,
+                "pull_all",
+                current,
+                total,
+                branch,
+                "skipped",
+                Some("cancelled".to_string()),
+            );
+            return PullAllWorktree {
+                branch: branch.clone(),
+                success: false,
+                already_up_to_date: false,
+                commits_pulled: 0,
+                message: "Operation cancelled".to_string(),
+            };
+        }
 
-                // Check for cancellation before starting
-                if cancel_token_ref.is_cancelled() {
-                    emit_progress(
-                        app,
-                        "pull_all",
-                        current,
-                        total,
-                        branch,
-                        "skipped",
-                        Some("cancelled".to_string()),
-                    );
-                    return PullAllWorktree {
-                        branch: branch.clone(),
-                        success: false,
-                        already_up_to_date: false,
-                        commits_pulled: 0,
-                        message: "Operation cancelled".to_string(),
-                    };
+        // Emit "in_progress" event
+        emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+
+        // Execute individual pull
+        let result = confirmed_pull_branch(&worktrees, branch, &paths[i])
+            .and_then(|resolved| pull_worktree(app, repo_name, resolved))
+            .and_then(require_successful_pull);
+
+        match result {
+            Ok(pull_result) => {
+                let details = if pull_result.already_up_to_date {
+                    Some("up to date".to_string())
+                } else {
+                    Some(format!("+{} commits", pull_result.commits_pulled))
+                };
+
+                emit_progress(app, "pull_all", current, total, branch, "success", details);
+
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: true,
+                    already_up_to_date: pull_result.already_up_to_date,
+                    commits_pulled: pull_result.commits_pulled,
+                    message: pull_result.message,
                 }
+            }
+            Err(e) => {
+                emit_progress(
+                    app,
+                    "pull_all",
+                    current,
+                    total,
+                    branch,
+                    "failed",
+                    Some(e.message.clone()),
+                );
 
-                // Emit "in_progress" event
-                emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
-
-                // Execute individual pull
-                let result = pull_worktree(app, &repo_name_owned, branch).and_then(require_successful_pull);
-
-                match result {
-                    Ok(pull_result) => {
-                        let details = if pull_result.already_up_to_date {
-                            Some("up to date".to_string())
-                        } else {
-                            Some(format!("+{} commits", pull_result.commits_pulled))
-                        };
-
-                        emit_progress(app, "pull_all", current, total, branch, "success", details);
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: true,
-                            already_up_to_date: pull_result.already_up_to_date,
-                            commits_pulled: pull_result.commits_pulled,
-                            message: pull_result.message,
-                        }
-                    }
-                    Err(e) => {
-                        emit_progress(
-                            app,
-                            "pull_all",
-                            current,
-                            total,
-                            branch,
-                            "failed",
-                            Some(e.message.clone()),
-                        );
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: false,
-                            already_up_to_date: false,
-                            commits_pulled: 0,
-                            message: e.message,
-                        }
-                    }
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: false,
+                    already_up_to_date: false,
+                    commits_pulled: 0,
+                    message: e.message,
                 }
-            })
-            .collect()
+            }
+        }
     });
 
     // Calculate summary stats
@@ -1458,15 +1326,13 @@ fn summarise_removals(repo_name: &str, items: Vec<RemoveSelectedItem>) -> Remove
 /// removal mutates the repo's worktree list and runs hooks, so parallelism is
 /// unsafe). Per-item failures are recorded and do not abort the batch.
 /// Cancellation is honoured between items via the global cancellation token.
-/// `force` is always true, matching the single-delete GUI behaviour.
-pub fn remove_selected_with_progress(
-    app: &tauri::AppHandle,
+/// Batch removal retains current-site and protected-branch safeguards.
+pub fn remove_selected_with_progress_identified(app: &tauri::AppHandle,
     repo_name: &str,
     branches: Vec<String>,
     delete_branch: bool,
     drop_db: bool,
-    skip_backup: bool,
-) -> WtResult<RemoveSelectedResult> {
+    skip_backup: bool, keep_ignored: bool, operation_id: &str) -> WtResult<RemoveSelectedResult> {
     validate_repo_name(repo_name)?;
     for branch in &branches {
         removal_target_arg(branch)?;
@@ -1477,8 +1343,8 @@ pub fn remove_selected_with_progress(
         return Ok(summarise_removals(repo_name, vec![]));
     }
 
-    // Registers globally and becomes the active operation; request_cancel() flips it.
-    let cancel_token = CancellationToken::new();
+    // Registers globally and becomes the active operation; a cancellation request with its ID flips it.
+    let cancel_token = CancellationToken::identified(operation_id)?;
 
     // Emit initial "pending" for all items so the panel shows the full list.
     for (i, branch) in branches.iter().enumerate() {
@@ -1496,22 +1362,34 @@ pub fn remove_selected_with_progress(
                 success: false,
                 branch_deleted: false,
                 message: "Operation cancelled".to_string(),
+                error_code: None,
             });
             continue;
         }
 
-        emit_progress(app, "remove_all", current, total, branch, "in_progress", None);
+        let details = keep_ignored.then(|| "Checking worktree and archiving any ignored files".to_string());
+        emit_progress(app, "remove_all", current, total, branch, "in_progress", details);
 
-        match remove_worktree(app, repo_name, branch, delete_branch, drop_db, skip_backup, true) {
+        match remove_worktree(app, repo_name, branch, delete_branch, drop_db, skip_backup, keep_ignored, false) {
             Ok(resp) if resp.result.success => {
                 let deleted = resp.result.branch_deleted;
-                let details = if deleted { "branch deleted" } else { "worktree removed" };
+                let mut details = if deleted { "Worktree removed; branch deleted" } else { "Worktree removed; branch retained" }.to_string();
+                if !resp.result.ignored_archive.is_empty() {
+                    details.push_str(&format!(" · Ignored files saved to {}", resp.result.ignored_archive));
+                }
+                if resp.result.db_drop_requested {
+                    details.push_str("; database drop requested (outcome unconfirmed)");
+                }
+                for hook in resp.hooks.iter().filter(|hook| hook.status == "failed") {
+                    details.push_str(&format!("; hook failed: {}", hook.name));
+                }
                 emit_progress(app, "remove_all", current, total, branch, "success", Some(details.to_string()));
                 items.push(RemoveSelectedItem {
                     branch: branch.clone(),
                     success: true,
                     branch_deleted: deleted,
-                    message: "removed".to_string(),
+                    message: details,
+                    error_code: None,
                 });
             }
             Ok(_) => {
@@ -1521,6 +1399,7 @@ pub fn remove_selected_with_progress(
                     success: false,
                     branch_deleted: false,
                     message: "removal reported failure".to_string(),
+                    error_code: None,
                 });
             }
             Err(e) => {
@@ -1530,6 +1409,7 @@ pub fn remove_selected_with_progress(
                     success: false,
                     branch_deleted: false,
                     message: e.message,
+                    error_code: Some(e.code),
                 });
             }
         }
@@ -1538,20 +1418,36 @@ pub fn remove_selected_with_progress(
     Ok(summarise_removals(repo_name, items))
 }
 
-/// Pull all worktrees with progress events (parallel execution)
+/// Pull all worktrees with progress events
 ///
-/// Pulls all worktrees in parallel (up to 4 concurrent) and emits progress events
+/// Pulls all worktrees in order and emits progress events
 /// for each one. Supports cancellation via per-operation cancellation tokens.
 /// Persists operation state to disk for resume capability.
 /// Returns aggregated results matching `PullAllResult` structure.
-pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResult<PullAllResult> {
+fn confirm_pull_targets(actual: &[(String, String)], expected: Option<&[(String, String)]>) -> WtResult<()> {
+    if let Some(expected) = expected {
+        let mut actual: Vec<_> = actual.iter().collect();
+        let mut expected: Vec<_> = expected.iter().collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        if actual != expected {
+            return Err(WtError::new("TARGETS_CHANGED", "The worktree list changed. Refresh and confirm the pull again."));
+        }
+    }
+    Ok(())
+}
+
+pub fn pull_all_with_progress_identified(repo_name: &str, app: &tauri::AppHandle, operation_id: &str, expected: Option<&[(String, String)]>) -> WtResult<PullAllResult> {
     validate_repo_name(repo_name)?;
 
     // Create a cancellation token for this specific operation
-    let cancel_token = CancellationToken::new();
+    let cancel_token = CancellationToken::identified(operation_id)?;
 
     // Get list of worktrees to know total count
     let worktrees = get_worktrees(app, repo_name)?;
+    let branch_names: Vec<String> = worktrees.iter().map(pull_target_label).collect();
+    let identities: Vec<(String, String)> = worktrees.iter().map(|wt| (pull_target_label(wt), wt.path.clone())).collect();
+    confirm_pull_targets(&identities, expected)?;
     let total = worktrees.len() as u32;
 
     if total == 0 {
@@ -1569,17 +1465,19 @@ pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResu
     }
 
     // Create operation state for persistence
-    let branch_names: Vec<String> = worktrees.iter().map(|wt| wt.branch.clone()).collect();
-    let op_state = OperationState::new(
+    let mut op_state = OperationState::new(
         PersistentOperationType::PullAll,
         repo_name,
         branch_names,
     );
 
-    // Save initial state
-    if let Err(e) = operation_state::save_state(&op_state) {
-        eprintln!("[wt] Warning: Failed to save initial operation state: {}", e);
+    for (item, wt) in op_state.items.iter_mut().zip(&worktrees) {
+        item.path = Some(wt.path.clone());
     }
+
+    // Save initial state
+    op_state.id = operation_id.to_string();
+    save_checkpoint(app, &op_state);
 
     // Emit initial "pending" status for all worktrees
     for (i, wt) in worktrees.iter().enumerate() {
@@ -1588,131 +1486,100 @@ pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResu
             "pull_all",
             (i + 1) as u32,
             total,
-            &wt.branch,
+            &pull_target_label(wt),
             "pending",
             None,
         );
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(default_thread_count())
-        .build()
-        .map_err(|e| {
-            // M19: Log error before returning for diagnosis
-            eprintln!("[wt] Failed to create thread pool: {}", e);
-            WtError::new(
-                "THREAD_POOL_ERROR",
-                format!("Failed to create thread pool: {}", e),
-            )
-        })?;
 
-    // Clone the cancellation token for use in the parallel closure
-    let cancel_token_ref = cancel_token.clone();
 
-    // Use a mutex to safely update operation state from parallel threads
-    let op_state_mutex = Arc::new(Mutex::new(op_state));
-    let op_state_ref = Arc::clone(&op_state_mutex);
+    let results: Vec<PullAllWorktree> = map_pull_targets(&worktrees, |(i, wt)| {
+        let target = pull_target_label(wt);
+        let branch = &target;
+        let current = (i + 1) as u32;
 
-    // Execute pulls in parallel
-    let results: Vec<PullAllWorktree> = pool.install(|| {
-        worktrees
-            .par_iter()
-            .enumerate()
-            .map(|(i, wt)| {
-                let branch = &wt.branch;
-                let current = (i + 1) as u32;
+        // Check for cancellation before starting (using per-operation token)
+        if cancel_token.is_cancelled() {
+            emit_progress(
+                app,
+                "pull_all",
+                current,
+                total,
+                branch,
+                "skipped",
+                Some("cancelled".to_string()),
+            );
 
-                // Check for cancellation before starting (using per-operation token)
-                if cancel_token_ref.is_cancelled() {
-                    emit_progress(
-                        app,
-                        "pull_all",
-                        current,
-                        total,
-                        branch,
-                        "skipped",
-                        Some("cancelled".to_string()),
-                    );
+            op_state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
+            save_checkpoint(app, &op_state);
 
-                    // H10: Minimise lock hold time — save outside lock
-                    let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                        state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
-                        Some(state.clone())
-                    } else { None };
-                    if let Some(s) = state_snapshot { let _ = operation_state::save_state(&s); }
+            return PullAllWorktree {
+                branch: branch.clone(),
+                success: false,
+                already_up_to_date: false,
+                commits_pulled: 0,
+                message: "Operation cancelled".to_string(),
+            };
+        }
 
-                    return PullAllWorktree {
-                        branch: branch.clone(),
-                        success: false,
-                        already_up_to_date: false,
-                        commits_pulled: 0,
-                        message: "Operation cancelled".to_string(),
-                    };
+        // Emit "in_progress" event before starting this pull
+        emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+
+        // Execute individual pull
+        // Resolve from the record already fetched: a detached target fails here
+        // instead of re-listing the whole repository inside pull_worktree.
+        let result = resolve_pull_branch(std::slice::from_ref(wt), branch)
+            .and_then(|resolved| pull_worktree(app, repo_name, resolved))
+            .and_then(require_successful_pull);
+
+        // L1: Removed unused _order tracking - completion order is not needed
+        // as progress events provide real-time status updates
+
+        match result {
+            Ok(pull_result) => {
+                let details = if pull_result.already_up_to_date {
+                    Some("up to date".to_string())
+                } else {
+                    Some(format!("+{} commits", pull_result.commits_pulled))
+                };
+
+                emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
+
+                op_state.mark_item_success(branch, details);
+                save_checkpoint(app, &op_state);
+
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: true,
+                    already_up_to_date: pull_result.already_up_to_date,
+                    commits_pulled: pull_result.commits_pulled,
+                    message: pull_result.message,
                 }
+            }
+            Err(e) => {
+                emit_progress(
+                    app,
+                    "pull_all",
+                    current,
+                    total,
+                    branch,
+                    "failed",
+                    Some(e.message.clone()),
+                );
 
-                // Emit "in_progress" event before starting this pull
-                emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+                op_state.mark_item_failed(branch, e.message.clone());
+                save_checkpoint(app, &op_state);
 
-                // Execute individual pull
-                let result = pull_worktree(app, repo_name, branch).and_then(require_successful_pull);
-
-                // L1: Removed unused _order tracking - completion order is not needed
-                // as progress events provide real-time status updates
-
-                match result {
-                    Ok(pull_result) => {
-                        let details = if pull_result.already_up_to_date {
-                            Some("up to date".to_string())
-                        } else {
-                            Some(format!("+{} commits", pull_result.commits_pulled))
-                        };
-
-                        emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
-
-                        // H10: Minimise lock hold time — save outside lock
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_success(branch, details);
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { let _ = operation_state::save_state(&s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: true,
-                            already_up_to_date: pull_result.already_up_to_date,
-                            commits_pulled: pull_result.commits_pulled,
-                            message: pull_result.message,
-                        }
-                    }
-                    Err(e) => {
-                        emit_progress(
-                            app,
-                            "pull_all",
-                            current,
-                            total,
-                            branch,
-                            "failed",
-                            Some(e.message.clone()),
-                        );
-
-                        // H10: Minimise lock hold time — save outside lock
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_failed(branch, e.message.clone());
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { let _ = operation_state::save_state(&s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: false,
-                            already_up_to_date: false,
-                            commits_pulled: 0,
-                            message: e.message,
-                        }
-                    }
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: false,
+                    already_up_to_date: false,
+                    commits_pulled: 0,
+                    message: e.message,
                 }
-            })
-            .collect()
+            }
+        }
     });
 
     // M2: Calculate summary stats with separate cancelled field for accurate reporting
@@ -1728,11 +1595,8 @@ pub fn pull_all_with_progress(repo_name: &str, app: &tauri::AppHandle) -> WtResu
         .count() as u32;
 
     // Mark operation as completed and clean up state file
-    if let Ok(mut state) = op_state_mutex.lock() {
-        state.mark_completed();
-        // Delete state file on successful completion
-        let _ = operation_state::delete_state(&state.id);
-    }
+    op_state.mark_completed();
+    let _ = operation_state::delete_state(&op_state.id);
 
     // The cancel_token is automatically cleaned up when it goes out of scope (Drop impl)
 
@@ -1791,7 +1655,7 @@ pub fn resume_pull_all_operation(
     validate_repo_name(&repo_name)?;
 
     // Create a cancellation token for this resumed operation
-    let cancel_token = CancellationToken::new();
+    let cancel_token = CancellationToken::identified(operation_id)?;
 
     // Get pending items to process
     let pending_branches = op_state.pending_item_names();
@@ -1806,11 +1670,14 @@ pub fn resume_pull_all_operation(
         return Ok(build_pull_all_result_from_state(&op_state));
     }
 
+    // Resume only targets still checked out where they were confirmed.
+    let worktrees = get_worktrees(app, &repo_name)?;
+    let confirmed_paths: std::collections::HashMap<String, Option<String>> =
+        op_state.items.iter().map(|item| (item.name.clone(), item.path.clone())).collect();
+
     // Mark operation as running again
     op_state.status = OperationStatus::Running;
-    if let Err(e) = operation_state::save_state(&op_state) {
-        eprintln!("[wt] Warning: Failed to save resumed operation state: {}", e);
-    }
+    save_checkpoint(app, &op_state);
 
     // Emit progress events for all items (showing current state)
     for (i, item) in op_state.items.iter().enumerate() {
@@ -1832,144 +1699,101 @@ pub fn resume_pull_all_operation(
         );
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(default_thread_count())
-        .build()
-        .map_err(|e| {
-            eprintln!("[wt] Failed to create thread pool: {}", e);
-            WtError::new(
-                "THREAD_POOL_ERROR",
-                format!("Failed to create thread pool: {}", e),
-            )
-        })?;
-
-    // Clone for parallel closure
-    let cancel_token_ref = cancel_token.clone();
-    let op_state_mutex = Arc::new(Mutex::new(op_state));
-    let op_state_ref = Arc::clone(&op_state_mutex);
 
     // Execute pulls for pending items only
-    let _new_results: Vec<PullAllWorktree> = pool.install(|| {
-        pending_branches
-            .par_iter()
-            .map(|branch| {
-                // Find the index of this branch for progress reporting
-                let current = {
-                    if let Ok(state) = op_state_ref.lock() {
-                        state
-                            .items
-                            .iter()
-                            .position(|i| &i.name == branch)
-                            .map(|i| (i + 1) as u32)
-                            .unwrap_or(1)
-                    } else {
-                        1
-                    }
+    let _new_results: Vec<PullAllWorktree> = map_pull_targets(&pending_branches, |(_, branch)| {
+        // Find the index of this branch for progress reporting
+        let current = op_state.items.iter().position(|i| &i.name == branch)
+            .map(|i| (i + 1) as u32).unwrap_or(1);
+
+        // Check for cancellation before starting
+        if cancel_token.is_cancelled() {
+            emit_progress(
+                app,
+                "pull_all",
+                current,
+                total,
+                branch,
+                "skipped",
+                Some("cancelled".to_string()),
+            );
+
+            op_state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
+            save_checkpoint(app, &op_state);
+
+            return PullAllWorktree {
+                branch: branch.clone(),
+                success: false,
+                already_up_to_date: false,
+                commits_pulled: 0,
+                message: "Operation cancelled".to_string(),
+            };
+        }
+
+        emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+
+        let result = confirmed_paths.get(branch).cloned().flatten()
+            .ok_or_else(|| WtError::new("TARGETS_CHANGED", "This pull was started by an older version of Grove. Refresh and confirm the pull again."))
+            .and_then(|path| confirmed_pull_branch(&worktrees, branch, &path).map(str::to_string))
+            .and_then(|resolved| pull_worktree(app, &repo_name, &resolved))
+            .and_then(require_successful_pull);
+
+        match result {
+            Ok(pull_result) => {
+                let details = if pull_result.already_up_to_date {
+                    Some("up to date".to_string())
+                } else {
+                    Some(format!("+{} commits", pull_result.commits_pulled))
                 };
 
-                // Check for cancellation before starting
-                if cancel_token_ref.is_cancelled() {
-                    emit_progress(
-                        app,
-                        "pull_all",
-                        current,
-                        total,
-                        branch,
-                        "skipped",
-                        Some("cancelled".to_string()),
-                    );
+                emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
 
-                    let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                        state.mark_item_skipped(branch, Some("Operation cancelled".to_string()));
-                        Some(state.clone())
-                    } else { None };
-                    if let Some(s) = state_snapshot { let _ = operation_state::save_state(&s); }
+                op_state.mark_item_success(branch, details);
+                save_checkpoint(app, &op_state);
 
-                    return PullAllWorktree {
-                        branch: branch.clone(),
-                        success: false,
-                        already_up_to_date: false,
-                        commits_pulled: 0,
-                        message: "Operation cancelled".to_string(),
-                    };
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: true,
+                    already_up_to_date: pull_result.already_up_to_date,
+                    commits_pulled: pull_result.commits_pulled,
+                    message: pull_result.message,
                 }
+            }
+            Err(e) => {
+                emit_progress(
+                    app,
+                    "pull_all",
+                    current,
+                    total,
+                    branch,
+                    "failed",
+                    Some(e.message.clone()),
+                );
 
-                emit_progress(app, "pull_all", current, total, branch, "in_progress", None);
+                op_state.mark_item_failed(branch, e.message.clone());
+                save_checkpoint(app, &op_state);
 
-                let result = pull_worktree(app, &repo_name, branch).and_then(require_successful_pull);
-
-                match result {
-                    Ok(pull_result) => {
-                        let details = if pull_result.already_up_to_date {
-                            Some("up to date".to_string())
-                        } else {
-                            Some(format!("+{} commits", pull_result.commits_pulled))
-                        };
-
-                        emit_progress(app, "pull_all", current, total, branch, "success", details.clone());
-
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_success(branch, details);
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { let _ = operation_state::save_state(&s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: true,
-                            already_up_to_date: pull_result.already_up_to_date,
-                            commits_pulled: pull_result.commits_pulled,
-                            message: pull_result.message,
-                        }
-                    }
-                    Err(e) => {
-                        emit_progress(
-                            app,
-                            "pull_all",
-                            current,
-                            total,
-                            branch,
-                            "failed",
-                            Some(e.message.clone()),
-                        );
-
-                        let state_snapshot = if let Ok(mut state) = op_state_ref.lock() {
-                            state.mark_item_failed(branch, e.message.clone());
-                            Some(state.clone())
-                        } else { None };
-                        if let Some(s) = state_snapshot { let _ = operation_state::save_state(&s); }
-
-                        PullAllWorktree {
-                            branch: branch.clone(),
-                            success: false,
-                            already_up_to_date: false,
-                            commits_pulled: 0,
-                            message: e.message,
-                        }
-                    }
+                PullAllWorktree {
+                    branch: branch.clone(),
+                    success: false,
+                    already_up_to_date: false,
+                    commits_pulled: 0,
+                    message: e.message,
                 }
-            })
-            .collect()
+            }
+        }
     });
 
-    // Build final result from operation state
-    let final_state = op_state_mutex.lock().map_err(|_| {
-        WtError::new("INTERNAL_ERROR", "Failed to acquire operation state lock")
-    })?;
-
-    // Mark as completed and clean up
-    let mut state = final_state.clone();
-    state.mark_completed();
-    let _ = operation_state::delete_state(&state.id);
-
-    Ok(build_pull_all_result_from_state(&state))
+    op_state.mark_completed();
+    let _ = operation_state::delete_state(&op_state.id);
+    Ok(build_pull_all_result_from_state(&op_state))
 }
 
 /// Build a PullAllResult from an OperationState.
 ///
 /// Used when resuming operations to construct the result from the
 /// accumulated state.
-fn build_pull_all_result_from_state(state: &OperationState) -> PullAllResult {
+fn build_pull_all_result_from_state(state: &crate::types::OperationState) -> PullAllResult {
     let worktrees: Vec<PullAllWorktree> = state
         .items
         .iter()
@@ -2030,212 +1854,6 @@ fn build_pull_all_result_from_state(state: &OperationState) -> PullAllResult {
     }
 }
 
-/// Prune repository with progress events
-///
-/// First prunes stale refs, then iterates through merged branches
-/// and emits progress events for each one. Supports cancellation via
-/// per-operation cancellation tokens.
-pub fn prune_with_progress(
-    repo_name: &str,
-    force: bool,
-    app: &tauri::AppHandle,
-) -> WtResult<PruneResult> {
-    validate_repo_name(repo_name)?;
-
-    // H2: Create a cancellation token for this operation
-    let cancel_token = CancellationToken::new();
-
-    // First, do a dry-run to get the list of branches that will be affected
-    // We parse the --json output to get the expected branches
-    let dry_run_args = vec!["prune", repo_name, "--json"];
-    let dry_run_output = execute_wt(app, &dry_run_args);
-
-    // H1: Parse the dry run using robust JSON extraction
-    let preview: Option<PruneResult> = match dry_run_output {
-        Ok(output) => extract_json_object::<PruneResult>(&output).ok(),
-        Err(_) => None,
-    };
-
-    let merged_branches = preview
-        .as_ref()
-        .map(|p| p.merged_branches.clone())
-        .unwrap_or_default();
-    let stale_refs_pruned = preview.as_ref().map(|p| p.stale_refs_pruned).unwrap_or(0);
-
-    let total = merged_branches.len() as u32;
-    let mut processed_branches: Vec<PrunedBranch> = Vec::new();
-
-    if total == 0 {
-        // No merged branches to process, just return the result
-        return Ok(PruneResult {
-            repo: repo_name.to_string(),
-            stale_refs_pruned,
-            merged_branches: vec![],
-            summary: PruneSummary {
-                branches_found: 0,
-                branches_deleted: 0,
-            },
-        });
-    }
-
-    // If force is true, we need to actually delete the branches
-    if force {
-        // H2: Check for cancellation before starting the force operation
-        if cancel_token.is_cancelled() {
-            // Emit cancelled status for all branches
-            for (i, branch) in merged_branches.iter().enumerate() {
-                let current = (i + 1) as u32;
-                emit_progress(
-                    app,
-                    "prune",
-                    current,
-                    total,
-                    &branch.name,
-                    "cancelled",
-                    Some("operation cancelled".to_string()),
-                );
-            }
-            return Ok(PruneResult {
-                repo: repo_name.to_string(),
-                stale_refs_pruned,
-                merged_branches: merged_branches
-                    .into_iter()
-                    .map(|b| PrunedBranch {
-                        name: b.name,
-                        deleted: false,
-                        reason: "cancelled".to_string(),
-                    })
-                    .collect(),
-                summary: PruneSummary {
-                    branches_found: total,
-                    branches_deleted: 0,
-                },
-            });
-        }
-
-        // Execute the actual prune with force flag
-        let mut args = vec!["prune", "-f"];
-        args.push(repo_name);
-        args.push("--json");
-
-        // Emit progress for each expected branch
-        for (i, branch) in merged_branches.iter().enumerate() {
-            // H2: Check for cancellation at each iteration
-            if cancel_token.is_cancelled() {
-                // Emit cancelled status for remaining branches
-                for (j, remaining_branch) in merged_branches.iter().enumerate().skip(i) {
-                    let current = (j + 1) as u32;
-                    emit_progress(
-                        app,
-                        "prune",
-                        current,
-                        total,
-                        &remaining_branch.name,
-                        "cancelled",
-                        Some("operation cancelled".to_string()),
-                    );
-                }
-                // Count deleted branches before moving
-                let branches_deleted =
-                    processed_branches.iter().filter(|b| b.deleted).count() as u32;
-                // Return partial results
-                return Ok(PruneResult {
-                    repo: repo_name.to_string(),
-                    stale_refs_pruned,
-                    merged_branches: processed_branches,
-                    summary: PruneSummary {
-                        branches_found: total,
-                        branches_deleted,
-                    },
-                });
-            }
-
-            let current = (i + 1) as u32;
-            emit_progress(
-                app,
-                "prune",
-                current,
-                total,
-                &branch.name,
-                "in_progress",
-                Some("deleting merged branch".to_string()),
-            );
-        }
-
-        let output = execute_wt(app, &args)?;
-
-        // H1: Parse the actual result using robust JSON extraction
-        let result: PruneResult = extract_json_object(&output)?;
-
-        // Emit completion events for each branch
-        for (i, branch) in result.merged_branches.iter().enumerate() {
-            let current = (i + 1) as u32;
-            let status = if branch.deleted { "success" } else { "skipped" };
-            let details = if branch.deleted {
-                Some("deleted".to_string())
-            } else {
-                Some(branch.reason.clone())
-            };
-            emit_progress(app, "prune", current, total, &branch.name, status, details);
-            processed_branches.push(branch.clone());
-        }
-
-        Ok(result)
-    } else {
-        // Dry run mode - just report what would be deleted
-        for (i, branch) in merged_branches.iter().enumerate() {
-            // H2: Check for cancellation at each iteration in dry-run mode
-            if cancel_token.is_cancelled() {
-                // Emit cancelled status for remaining branches
-                for (j, remaining_branch) in merged_branches.iter().enumerate().skip(i) {
-                    let current = (j + 1) as u32;
-                    emit_progress(
-                        app,
-                        "prune",
-                        current,
-                        total,
-                        &remaining_branch.name,
-                        "cancelled",
-                        Some("operation cancelled".to_string()),
-                    );
-                }
-                // Return partial results
-                return Ok(PruneResult {
-                    repo: repo_name.to_string(),
-                    stale_refs_pruned,
-                    merged_branches: processed_branches,
-                    summary: PruneSummary {
-                        branches_found: total,
-                        branches_deleted: 0,
-                    },
-                });
-            }
-
-            let current = (i + 1) as u32;
-            emit_progress(
-                app,
-                "prune",
-                current,
-                total,
-                &branch.name,
-                "pending",
-                Some(format!("would delete: {}", branch.reason)),
-            );
-            processed_branches.push(branch.clone());
-        }
-
-        Ok(PruneResult {
-            repo: repo_name.to_string(),
-            stale_refs_pruned,
-            merged_branches: processed_branches,
-            summary: PruneSummary {
-                branches_found: total,
-                branches_deleted: 0,
-            },
-        })
-    }
-}
-
 // ============================================================================
 // Phase 3: Details Panel - Commits and File Changes
 // ============================================================================
@@ -2286,8 +1904,19 @@ pub fn get_uncommitted_files(
 ///
 /// Executes `wt config --json` and parses the output.
 pub fn get_config(app: &tauri::AppHandle) -> WtResult<crate::types::Config> {
-    let output = execute_wt(app, &["config", "--json"])?;
+    get_config_for_repo(app, None)
+}
 
+pub fn get_config_for_repo(app: &tauri::AppHandle, repo: Option<&str>) -> WtResult<crate::types::Config> {
+    let mut args = vec!["config"];
+    if let Some(repo) = repo { validate_repo_name(repo)?; args.push(repo); }
+    args.push("--json");
+    let output = execute_wt(app, &args)?;
+
+    parse_config(&output)
+}
+
+fn parse_config(output: &str) -> WtResult<crate::types::Config> {
     #[derive(Deserialize)]
     struct ConfigResponse {
         #[allow(dead_code)]
@@ -2301,12 +1930,14 @@ pub fn get_config(app: &tauri::AppHandle) -> WtResult<crate::types::Config> {
         protected_branches: Vec<String>,
         config_dir: Option<String>,
         hooks_dir: Option<String>,
-        #[serde(alias = "repos_dir")]
+        repos_dir: Option<String>,
         herd_root: Option<String>,
         hooks_enabled: bool,
         database: Option<ConfigDatabase>,
         #[serde(default)]
         url_subdomain: Option<String>,
+        #[serde(default)]
+        config_sources: std::collections::HashMap<String, String>,
     }
 
     #[derive(Deserialize)]
@@ -2316,14 +1947,14 @@ pub fn get_config(app: &tauri::AppHandle) -> WtResult<crate::types::Config> {
         user: Option<String>,
     }
 
-    let response: ConfigResponse = extract_json_object(&output)?;
+    let response: ConfigResponse = extract_json_object(output)?;
 
     Ok(crate::types::Config {
         default_base_branch: response.data.default_base_branch,
         protected_branches: response.data.protected_branches,
         config_dir: response.data.config_dir,
         hooks_dir: response.data.hooks_dir,
-        herd_root: response.data.herd_root,
+        herd_root: response.data.herd_root.or(response.data.repos_dir),
         hooks_enabled: response.data.hooks_enabled,
         database: response.data.database.map(|db| crate::types::ConfigDatabase {
             enabled: db.enabled,
@@ -2331,6 +1962,7 @@ pub fn get_config(app: &tauri::AppHandle) -> WtResult<crate::types::Config> {
             user: db.user,
         }),
         url_subdomain: response.data.url_subdomain,
+        config_sources: response.data.config_sources,
     })
 }
 
@@ -2409,6 +2041,10 @@ pub fn clone_repository(
     name: Option<&str>,
     default_branch: Option<&str>,
 ) -> WtResult<CloneResult> {
+    execute_wt_json_result(app, &clone_args(url, name, default_branch)?)
+}
+
+fn clone_args<'a>(url: &'a str, name: Option<&'a str>, default_branch: Option<&'a str>) -> WtResult<Vec<&'a str>> {
     validate_git_url(url)?;
 
     if let Some(n) = name {
@@ -2421,19 +2057,16 @@ pub fn clone_repository(
 
     let mut args = vec!["clone", url];
 
-    if let Some(n) = name {
-        args.push(n);
+    if name.is_some() || default_branch.is_some() {
+        args.push(name.unwrap_or(""));
     }
-
     if let Some(b) = default_branch {
-        args.push("--branch");
         args.push(b);
     }
 
     args.push("--json");
 
-    // Clone can take a long time - use execute_wt_json_result for graceful error handling
-    execute_wt_json_result(app, &args)
+    Ok(args)
 }
 
 /// Repair a repository
@@ -2446,6 +2079,37 @@ pub fn repair_repository(app: &tauri::AppHandle, repo_name: &str) -> WtResult<Re
     let output = execute_wt(app, &["repair", repo_name, "--json"])?;
 
     extract_json_object(&output)
+}
+
+/// Arguments for `grove lock|unlock`. The reason is user text, so it may not pose as a flag.
+pub(crate) fn worktree_lock_args<'a>(repo_name: &'a str, branch: &'a str, locked: bool, reason: &'a str) -> WtResult<Vec<&'a str>> {
+    validate_repo_name(repo_name)?;
+    validate_branch_name(branch)?;
+    let reason = reason.trim();
+    if reason.starts_with('-') || reason.chars().any(|c| c.is_control()) || reason.chars().count() > 200 {
+        return Err(WtError::new(
+            "INVALID_INPUT",
+            "The lock reason must be one line of up to 200 characters and cannot start with '-'",
+        ));
+    }
+    let mut args = vec![if locked { "lock" } else { "unlock" }, repo_name, branch];
+    if locked && !reason.is_empty() {
+        args.push(reason);
+    }
+    args.push("--json");
+    Ok(args)
+}
+
+/// Lock a worktree so nothing removes it by mistake, or unlock it again.
+pub fn set_worktree_lock(
+    app: &tauri::AppHandle,
+    repo_name: &str,
+    branch: &str,
+    locked: bool,
+    reason: &str,
+) -> WtResult<WorktreeLockResult> {
+    let args = worktree_lock_args(repo_name, branch, locked, reason)?;
+    execute_wt_json_result(app, &args)
 }
 
 /// Unlock without forcing: preserve recent locks and locks held by running processes.
@@ -2473,31 +2137,7 @@ fn unlock_result(repo_name: &str, stdout: &str, stderr: &str) -> UnlockResult {
 /// Returns the path to ~/.groverc (the CLI's config file location)
 /// Also checks HERD_ROOT/.groveconfig as a fallback
 pub fn get_config_path() -> WtResult<String> {
-    // Get home directory
-    let home = std::env::var("HOME").map_err(|_| {
-        WtError::new(
-            "CONFIG_NOT_FOUND",
-            "Could not determine home directory",
-        )
-    })?;
-
-    // Primary config location: ~/.groverc
-    let config_path = format!("{}/.groverc", home);
-    if std::path::Path::new(&config_path).exists() {
-        return Ok(config_path);
-    }
-
-    // Fallback: check HERD_ROOT/.groveconfig
-    if let Ok(herd_root) = std::env::var("HERD_ROOT") {
-        let herd_config = format!("{}/.groveconfig", herd_root);
-        if std::path::Path::new(&herd_config).exists() {
-            return Ok(herd_config);
-        }
-    }
-
-    // If neither exists, return the primary path (will be created)
-    // This allows the "open config" action to create a new file
-    Ok(config_path)
+    Ok(crate::config_files::get_global_config_path()?.to_string_lossy().into_owned())
 }
 
 /// Generate a markdown health report for a repository
@@ -2509,6 +2149,26 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
     // Get health data
     let health = get_health(app, repo_name)?;
 
+    Ok(format_health_report(&health, repo_name))
+}
+
+fn health_label<'a>(branch: &'a str, path: Option<&'a str>) -> &'a str {
+    if branch.is_empty() || branch == "(detached)" { path.unwrap_or("(detached)") } else { branch }
+}
+
+/// One line of literal Markdown text: a path like `/tmp/_x_` or `<draft>` must not render as markup.
+fn markdown_text(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match c {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' => { out.push('\\'); out.push(c) }
+            _ => out.push(c),
+        }
+        out
+    })
+}
+
+fn format_health_report(health: &HealthResult, repo_name: &str) -> String {
     // Get current timestamp
     let now = chrono::Local::now();
     let timestamp = now.format("%Y-%m-%d %H:%M").to_string();
@@ -2522,10 +2182,11 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
 
     // Summary
     report.push_str("## Summary\n");
-    report.push_str(&format!(
-        "- **Overall Grade**: {} ({}%)\n",
-        health.overall_grade, health.overall_score
-    ));
+    if health.overall_grade == crate::types::HealthGrade::Unknown {
+        report.push_str("- **Overall Grade**: Unknown\n");
+    } else {
+        report.push_str(&format!("- **Overall Grade**: {} ({}%)\n", health.overall_grade, health.score.unwrap_or(health.overall_score)));
+    }
     report.push_str(&format!("- **Total Worktrees**: {}\n", health.worktree_count));
     report.push_str(&format!(
         "- **Healthy**: {} ({:.0}%)\n",
@@ -2568,7 +2229,9 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
         };
         report.push_str(&format!(
             "| {} | {} | {} | {} |\n",
-            wt.branch, wt.grade, wt.score, issues_str
+            markdown_text(health_label(&wt.branch, wt.path.as_deref())), wt.grade,
+            if wt.grade == crate::types::HealthGrade::Unknown { "Unknown".into() } else { wt.score.to_string() },
+            issues_str
         ));
     }
 
@@ -2583,12 +2246,12 @@ pub fn generate_health_report(app: &tauri::AppHandle, repo_name: &str) -> WtResu
             };
             report.push_str(&format!(
                 "- {} **{}**: {} ({})\n",
-                severity_icon, issue.severity, issue.message, issue.worktree
+                severity_icon, issue.severity, issue.message, markdown_text(health_label(&issue.worktree, issue.path.as_deref()))
             ));
         }
     }
 
-    Ok(report)
+    report
 }
 
 // ============================================================================
@@ -2616,19 +2279,249 @@ pub fn register_repo(app: &tauri::AppHandle, path: &std::path::Path) -> WtResult
     let path_str = path.to_str().ok_or_else(|| {
         WtError::new("INVALID_PATH", "Path contains non-UTF-8 characters")
     })?;
-    execute_wt(app, &["register", path_str])?;
-    Ok(())
+    let output = execute_wt(app, &["register", path_str, "--json"])?;
+    registration_result(&output)
+}
+
+fn registration_result(output: &str) -> WtResult<()> {
+    #[derive(Deserialize)]
+    struct Receipt { success: bool }
+    if extract_json_object::<Receipt>(output)?.success { Ok(()) }
+    else { Err(WtError::new("REGISTER_FAILED", "The CLI could not register this repository")) }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn prepared_sidecar_can_register_a_repository_for_the_desktop() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let fixture = root.join("example.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare"]).arg(&fixture)
+            .env("HOME", root).status().unwrap().success());
+        let cli = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("binaries/grove-{}", env!("GROVE_BUILD_TARGET")));
+        let result = std::process::Command::new(cli)
+            .arg("register").arg(&fixture).arg("--json")
+            .env("HOME", root).env("HERD_ROOT", root.join("registered"))
+            .env("GROVE_CONFIG", "/dev/null")
+            .output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        registration_result(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+        assert!(root.join("registered/example.git/HEAD").is_file());
+    }
+
+    #[test]
+    fn legacy_graded_health_keeps_its_known_score() {
+        let result = parse_health(r#"{"repo":"sample","overall_grade":"B","overall_score":85,"worktree_count":0,"summary":{"healthy":0,"warning":0,"critical":0},"worktrees":[],"issues":[]}"#).unwrap();
+        assert_eq!(result.score, Some(85));
+    }
+
+    #[test]
+    fn registration_requires_a_successful_cli_receipt() {
+        assert!(registration_result(r#"{"success":true,"repo":"fixture","path":"/fixture"}"#).is_ok());
+        assert!(registration_result(r#"{"success":false}"#).is_err());
+        assert!(registration_result("not a CLI receipt").is_err());
+    }
+
+    #[test]
+    fn branch_validation_matches_cli_ref_rules() {
+        for name in ["é", "refs/main", "HEAD", "topic.lock/x", "a//b", "a/.b", "release.", "a/", "/a", "a+b", "a,b", "a@b", "a#b", "a=b", "a~b"] {
+            assert!(validate_branch_name(name).is_err(), "accepted {name}");
+        }
+        assert!(validate_branch_name("release/v1.2").is_ok());
+        for base in ["HEAD", "origin/HEAD", "refs/tags/v1.0", "main"] {
+            assert!(validate_start_point(base).is_ok(), "rejected base {base}");
+        }
+        for base in ["-x", "a..b", "a b"] {
+            assert!(validate_start_point(base).is_err(), "accepted base {base}");
+        }
+    }
+
+    #[test]
+    fn create_passes_a_supported_template_flag() {
+        assert_eq!(add_args("repo", "topic", Some("main"), Some("basic"), false), ["add", "repo", "topic", "main", "--json", "-t", "basic"]);
+    }
+
+    #[test]
+    fn lock_args_pass_the_reason_and_refuse_flag_like_text() {
+        assert_eq!(worktree_lock_args("scooda", "events-handover", true, " Events ").unwrap(), ["lock", "scooda", "events-handover", "Events", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "events-handover", true, "").unwrap(), ["lock", "scooda", "events-handover", "--json"]);
+        assert_eq!(worktree_lock_args("scooda", "events-handover", false, "ignored").unwrap(), ["unlock", "scooda", "events-handover", "--json"]);
+        assert!(worktree_lock_args("scooda", "events-handover", true, "-f").is_err());
+        assert!(worktree_lock_args("scooda", "events-handover", true, "two\nlines").is_err());
+    }
+
+    #[test]
+    fn lifecycle_hooks_have_a_longer_deadline_than_queries() {
+        for op in ["add", "clone", "rm", "pull", "sync", "prune-execute"] {
+            assert!(sidecar_timeout(&[op]) > sidecar_timeout(&["ls"]));
+        }
+        assert_eq!(sidecar_timeout(&["removal-check"]).as_secs(), 60);
+    }
+
+    #[test]
+    fn pull_confirmation_rejects_changed_targets() {
+        let pair = |label: &str, path: &str| (label.to_string(), path.to_string());
+        let confirmed = vec![pair("one", "/r/one"), pair("two", "/r/two")];
+        assert!(confirm_pull_targets(&[pair("one", "/r/one"), pair("other", "/r/two")], Some(&confirmed)).is_err());
+        assert!(confirm_pull_targets(&[pair("two", "/r/two"), pair("one", "/r/one")], Some(&confirmed)).is_ok());
+        assert!(confirm_pull_targets(&[pair("two", "/r/moved"), pair("one", "/r/one")], Some(&confirmed)).is_err());
+        assert!(confirm_pull_targets(&[], Some(&confirmed)).is_err());
+    }
+
     use super::*;
 
     #[test]
-    fn test_is_wt_available() {
-        // This will pass if wt is installed, fail if not
-        // Just ensure it doesn't panic
-        // Requires AppHandle - tested via integration tests
+    fn pull_targets_preserve_identity_and_reject_unpullable_heads() {
+        let make = |path: &str, branch: &str, sha: &str| -> Worktree {
+            serde_json::from_value(serde_json::json!({
+                "path": path, "branch": branch, "sha": sha, "dirty": false
+            })).unwrap()
+        };
+        let trees = vec![
+            make("/tmp/a", "", "abc123"),
+            make("/tmp/b", "", "def456"),
+            make("/tmp/new", "new", "0000000"),
+            make("/tmp/main", "main", "abc123"),
+        ];
+        assert_ne!(pull_target_label(&trees[0]), pull_target_label(&trees[1]));
+        assert!(resolve_pull_branch(&trees, "/tmp/a").unwrap_err().message.contains("detached HEAD"));
+        assert!(resolve_pull_branch(&trees, "new").unwrap_err().message.contains("unborn HEAD"));
+        assert!(resolve_pull_branch(&trees, "missing").unwrap_err().message.contains("no longer exists"));
+        assert!(resolve_pull_branch(&trees, "").is_err());
+        assert_eq!(resolve_pull_branch(&trees, "main").unwrap(), "main");
+        assert_eq!(resolve_pull_branch(&trees, "/tmp/main").unwrap(), "main");
+        assert_eq!(confirmed_pull_branch(&trees, "main", "/tmp/main").unwrap(), "main");
+        assert_eq!(confirmed_pull_branch(&trees, "main", "/tmp/elsewhere").unwrap_err().code, "TARGETS_CHANGED");
+    }
+
+
+    #[test]
+    fn bundled_startup_probe_preserves_success_missing_file_and_failure_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grove");
+        let missing = probe_bundled_cli(std::process::Command::new(&path)).unwrap_err();
+        assert_eq!(missing.code, "BUNDLED_CLI_MISSING");
+        std::fs::write(&path, "#!/usr/bin/env zsh\nprint -r -- 'grove version 4.2.0'\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut command = std::process::Command::new(&path);
+        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        assert_eq!(probe_bundled_cli(command).unwrap(), "grove version 4.2.0");
+        std::fs::write(&path, "#!/bin/sh\necho 'fixture startup failure' >&2\nexit 7\n").unwrap();
+        let failure = probe_bundled_cli(std::process::Command::new(&path)).unwrap_err();
+        assert_eq!(failure.code, "COMMAND_FAILED");
+        assert!(failure.message.contains("7"));
+        assert!(failure.message.contains("fixture startup failure"));
+    }
+
+    #[test]
+    fn reviewed_removal_contract() {
+        assert_eq!(removal_target_arg("fix/deploy-env-guard").unwrap(), "fix/deploy-env-guard");
+        assert_eq!(removal_target_arg("alias-name").unwrap(), "alias-name");
+        assert_eq!(removal_target_arg("/tmp/agent..work").unwrap(), "--path=/tmp/agent..work");
+        let error = command_output_error(false, "", "→ stop failed...\nSwitch aborted\nTOKEN=secret").unwrap();
+        assert!(error.message.contains("stop failed...\nSwitch aborted"));
+        assert!(!error.message.contains("secret"));
+        let error = command_output_error(true, r#"{"success":false,"error":{"code":"DATABASE_UNSAFE","message":"Identity mismatch\nNo database dropped"}}"#, "").unwrap();
+        assert_eq!(error.code, "DATABASE_UNSAFE");
+        assert!(error.message.contains('\n'));
+        assert!(command_output_error(true, "{}", "warning").is_none());
+    }
+
+    #[test]
+    fn pulls_sharing_refs_never_overlap() {
+        use std::sync::atomic::AtomicUsize;
+        let active = AtomicUsize::new(0);
+        let results = map_pull_targets(&[0; 8], |_| {
+            let overlapping = active.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            active.fetch_sub(1, Ordering::SeqCst);
+            overlapping
+        });
+        assert_eq!(results, vec![0; 8]);
+    }
+
+    #[test]
+    fn batch_pull_updates_eight_worktrees_of_one_bare_repository() {
+        let scratch = tempfile::tempdir().unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("HOME", scratch.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
+                .args(args)
+                .output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let root = scratch.path();
+        let origin = root.join("origin");
+        let bare = root.join("shared.git");
+        git(root, &["init", "-q", "-b", "main", "origin"]);
+        git(&origin, &["commit", "--allow-empty", "-qm", "initial"]);
+        git(root, &["clone", "--bare", "origin", "shared.git"]);
+        git(&bare, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+        let worktrees: Vec<_> = (0..8).map(|i| {
+            let name = format!("topic-{i}");
+            let path = root.join(&name);
+            git(&bare, &["worktree", "add", "-qb", &name, path.to_str().unwrap(), "main"]);
+            path
+        }).collect();
+        git(&origin, &["commit", "--allow-empty", "-qm", "upstream change"]);
+        let expected = git(&origin, &["rev-parse", "HEAD"]);
+        let heads = map_pull_targets(&worktrees, |(_, worktree)| {
+            git(worktree, &["pull", "--rebase", "origin", "main"]);
+            git(worktree, &["rev-parse", "HEAD"])
+        });
+        assert_eq!(heads, vec![expected; 8]);
+    }
+
+    #[test]
+    fn clone_branch_is_the_third_positional_argument() {
+        let url = "https://example.test/sample.git";
+        assert_eq!(clone_args(url, Some("work"), Some("develop")).unwrap(),
+            ["clone", url, "work", "develop", "--json"]);
+        assert_eq!(clone_args(url, None, Some("develop")).unwrap(),
+            ["clone", url, "", "develop", "--json"]);
+        assert_eq!(clone_args(url, None, None).unwrap(), ["clone", url, "--json"]);
+    }
+
+    #[test]
+    fn report_uses_detached_identity_and_unknown_score() {
+        let health: HealthResult = serde_json::from_value(serde_json::json!({
+            "repo":"repo","overall_grade":"?","overall_score":65,"score":null,"worktree_count":1,
+            "summary":{"healthy":0,"warning":1,"critical":0},
+            "issues":[{"severity":"warning","worktree":"(detached)","path":"/fixture/one\n# split","message":"Check base"}],
+            "worktrees":[{"branch":"(detached)","path":"/fixture/one","grade":"?","score":0,"issues":[]}]
+        })).unwrap();
+        let report = format_health_report(&health, "repo");
+        assert!(!report.contains("65%"));
+        assert!(report.contains("/fixture/one"));
+        assert!(!report.contains("| ? | 0 |"));
+        assert!(report.contains("(/fixture/one # split)"));
+        assert_eq!(markdown_text("/tmp/_parked_/<draft>|x"), "/tmp/\\_parked\\_/\\<draft\\>\\|x");
+        assert_eq!(markdown_text("/tmp/A&amp;B"), "/tmp/A\\&amp;B");
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(json["worktrees"][0]["path"], "/fixture/one");
+        assert_eq!(json["issues"][0]["path"], "/fixture/one\n# split");
+        assert!(json.get("score").unwrap().is_null());
+    }
+
+    #[test]
+    fn config_accepts_canonical_and_legacy_roots() {
+        for (fields, expected) in [
+            (r#""herd_root":"/new","repos_dir":"/old""#, "/new"),
+            (r#""repos_dir":"/old""#, "/old"),
+            (r#""herd_root":"/new""#, "/new"),
+        ] {
+            let json = format!(r#"{{"success":true,"data":{{"protected_branches":[],"hooks_enabled":true,{fields}}}}}"#);
+            assert_eq!(parse_config(&json).unwrap().herd_root.as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -3030,9 +2923,9 @@ Some trailing text that isn't JSON"#;
     #[test]
     fn test_summarise_removals_counts() {
         let items = vec![
-            RemoveSelectedItem { branch: "a".into(), success: true, branch_deleted: true, message: "removed".into() },
-            RemoveSelectedItem { branch: "b".into(), success: false, branch_deleted: false, message: "boom".into() },
-            RemoveSelectedItem { branch: "c".into(), success: false, branch_deleted: false, message: "Operation cancelled".into() },
+            RemoveSelectedItem { branch: "a".into(), success: true, branch_deleted: true, message: "removed".into(), error_code: None },
+            RemoveSelectedItem { branch: "b".into(), success: false, branch_deleted: false, message: "boom".into(), error_code: None },
+            RemoveSelectedItem { branch: "c".into(), success: false, branch_deleted: false, message: "Operation cancelled".into(), error_code: None },
         ];
         let result = summarise_removals("myrepo", items);
         assert_eq!(result.repo, "myrepo");
@@ -3046,12 +2939,40 @@ Some trailing text that isn't JSON"#;
     fn test_remove_selected_result_serde_roundtrip() {
         let result = summarise_removals(
             "r",
-            vec![RemoveSelectedItem { branch: "x".into(), success: true, branch_deleted: false, message: "removed".into() }],
+            vec![RemoveSelectedItem { branch: "x".into(), success: true, branch_deleted: false, message: "removed".into(), error_code: None }],
         );
         let json = serde_json::to_string(&result).unwrap();
         let parsed: RemoveSelectedResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.worktrees.len(), 1);
         assert_eq!(parsed.worktrees[0].branch, "x");
         assert_eq!(parsed.summary.succeeded, 1);
+    }
+}
+
+fn save_checkpoint(app: &tauri::AppHandle, state: &crate::types::OperationState) {
+    if let Err(error) = operation_state::save_state(state) {
+        if error.code != "STALE_CHECKPOINT" {
+            emit_progress(app, &state.operation_type.to_string(), state.completed_items, state.total_items, "", "recovery_unavailable", Some(format!("Operation continues, recovery is unavailable: {}", error.message)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod runtime_identity_tests {
+    use super::*;
+    #[test]
+    fn batches_are_exclusive_and_cancel_requires_matching_id() {
+        let id = Uuid::new_v4().to_string();
+        let token = CancellationToken::identified(&id).unwrap();
+        assert!(matches!(CancellationToken::single(), Err(error) if error.code == "OPERATION_BUSY"));
+        assert!(CancellationToken::identified(&Uuid::new_v4().to_string()).is_err());
+        request_cancel_by_id(&Uuid::new_v4().to_string());
+        assert!(!token.is_cancelled());
+        let worker = token.clone(); drop(worker);
+        assert!(CancellationToken::identified(&Uuid::new_v4().to_string()).is_err());
+        request_cancel_by_id(&id); assert!(token.is_cancelled());
+        drop(token);
+        let next = CancellationToken::identified(&Uuid::new_v4().to_string()).unwrap();
+        assert!(!next.is_cancelled());
     }
 }

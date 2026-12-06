@@ -35,6 +35,7 @@ export function useWorktreeWatcher() {
   const isWatching = ref(false);
   const currentRepo = ref<string | null>(null);
 
+  let transition = Promise.resolve();
   let unlisten: UnlistenFn | null = null;
   let debounceTimeout: ReturnType<typeof setTimeout> | null = null;
   const changeCallbacks: Array<(event: WorktreeChangedEvent) => void> = [];
@@ -44,13 +45,19 @@ export function useWorktreeWatcher() {
    *
    * @param repoName - Name of the repository to watch
    */
-  async function startWatching(repoName: string): Promise<void> {
+  function startWatching(repoName: string, paths: string[]): Promise<void> {
+    transition = transition.then(() => switchTo(repoName, paths));
+    return transition;
+  }
+
+  async function switchTo(repoName: string, paths: string[]): Promise<void> {
     // Stop any existing watcher
-    await stopWatching();
+    await stopCurrent();
 
     try {
       // Start the backend watcher
-      await startWatchingRepo(repoName);
+      await startWatchingRepo(repoName, paths);
+      currentRepo.value = repoName;
 
       // Listen for change events with debouncing
       unlisten = await listen<WorktreeChangedEvent>('worktree_changed', (event) => {
@@ -72,18 +79,22 @@ export function useWorktreeWatcher() {
         }
       });
 
-      currentRepo.value = repoName;
       isWatching.value = true;
     } catch (error) {
       console.error('[useWorktreeWatcher] Failed to start watching:', error);
-      isWatching.value = false;
+      await stopCurrent();
     }
   }
 
   /**
    * Stop watching the current repository.
    */
-  async function stopWatching(): Promise<void> {
+  function stopWatching(): Promise<void> {
+    transition = transition.then(stopCurrent);
+    return transition;
+  }
+
+  async function stopCurrent(): Promise<void> {
     // Clear any pending debounce timeout
     if (debounceTimeout) {
       clearTimeout(debounceTimeout);

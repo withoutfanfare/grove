@@ -97,6 +97,20 @@ describe('HealthPanel', () => {
     wrapper.unmount()
   })
 
+  it('distinguishes detached worktrees by path and hides an unknown overall score', async () => {
+    const paths = ['/fixtures/first', '/fixtures/second']
+    mockTauriInvoke.mockImplementation(async command => command === 'get_repo_health' ? {
+      ...healthFixture, overall_grade: '?', overall_score: 65,
+      issues: paths.map(path => ({ path, worktree: '(detached)', severity: 'warning', message: 'status-unknown' })),
+      worktrees: paths.map(path => ({ path, branch: '(detached)', grade: '?', score: 0, issues: ['status-unknown'] })),
+    } : paths.map(path => ({ ...worktreeFixture[0], path, branch: '' })))
+    const wrapper = await mountOpenPanel()
+    for (const path of paths) expect(wrapper.text()).toContain(path)
+    expect(wrapper.text()).not.toContain('65/100')
+    expect(wrapper.text()).not.toContain('status-unknown')
+    wrapper.unmount()
+  })
+
   it('shows score impact, severity legend and the scoring explainer', async () => {
     const wrapper = await mountOpenPanel()
     const text = wrapper.text()
@@ -157,5 +171,23 @@ describe('HealthPanel', () => {
     const tile = wrapper.find('[title="Worktrees scoring below 60"]')
     expect(tile.exists()).toBe(true)
     wrapper.unmount()
+  })
+})
+
+describe('HealthPanel errors', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    resetTauriMocks()
+  })
+
+  it('keeps the real reason from a plain {code, message} rejection', async () => {
+    mockTauriInvoke.mockImplementation((command: string) =>
+      command === 'get_repo_health'
+        ? Promise.reject({ code: 'GIT_ERROR', message: "fatal: Unable to create '.git/index.lock': File exists" })
+        : Promise.resolve([])
+    )
+    const wrapper = await mountOpenPanel()
+    expect(wrapper.text()).toContain('index.lock')
+    expect(wrapper.text()).not.toContain('may not have any worktrees')
   })
 })

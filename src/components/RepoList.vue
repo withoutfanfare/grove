@@ -8,10 +8,10 @@
  * Phase 4: Added Clone button and repository actions menu.
  * Phase 5: Enhanced three-dot menu with Edit Config, Manage Hooks, Refresh.
  */
-import { computed, ref, onMounted, watch } from 'vue'
+import { computed, ref, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useWorktreeStore } from '../stores'
-import { useRepos, useWorktrees, useRecent, useListNavigation, useKeyboardShortcuts, useShortcutTooltip, useSearch, useToast, useWt } from '../composables'
+import { useRepos, useWorktrees, useRecent, useKeyboardShortcuts, useShortcutTooltip, useSearch, useToast, useWt } from '../composables'
 import { SIconButton, SListRow } from '@stuntrocket/ui'
 import { SkeletonList, Dropdown, DropdownItem } from './ui'
 import { SSkeleton } from '@stuntrocket/ui'
@@ -29,11 +29,11 @@ const emit = defineEmits<{
 const store = useWorktreeStore()
 const { repositories, selectedRepoName, loading, recentWorktrees, loadingRecent } = storeToRefs(store)
 const { selectRepository, refreshRepositories } = useRepos()
-const { fetchWorktrees, openInEditor, openInTerminal, openInBrowser } = useWorktrees()
+const { fetchWorktrees, fetchWorktreesForRepo, openInEditor, openInTerminal, openInBrowser } = useWorktrees()
 const { fetchRecentWorktrees } = useRecent()
 const { tooltipWithShortcut: _tooltipWithShortcut } = useShortcutTooltip()
 const { toast } = useToast()
-const { repairRepository, unlockRepository, saveReportToDesktop } = useWt()
+const { repairRepository, unlockRepository, saveReportToDesktop, toWtError } = useWt()
 
 // Clone modal state
 const showCloneModal = ref(false)
@@ -125,24 +125,15 @@ const activeTab = ref<TabType>('repos')
 // Track which repo is currently loading (for visual feedback)
 const loadingRepoName = ref<string | null>(null)
 
-// Keyboard navigation for repository list
-const {
-  focusedIndex: _focusedIndex,
-  navigateUp,
-  navigateDown,
-  selectIndex,
-  getCurrentItem,
-} = useListNavigation(() => filteredRepositories.value)
-
-// Update focused index when selected repo changes externally
-watch(selectedRepoName, (name) => {
-  if (name) {
-    const index = filteredRepositories.value.findIndex(r => r.name === name)
-    if (index !== -1) {
-      selectIndex(index)
-    }
-  }
-})
+function moveRepoFocus(event: KeyboardEvent, offset: number) {
+  const row = event.target
+  if (!(row instanceof HTMLElement) || !row.matches('[data-repo-row]')) return
+  const rows = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[data-repo-row][tabindex="0"]'))
+  const index = rows.indexOf(row)
+  if (index < 0) return
+  event.preventDefault()
+  rows[(index + offset + rows.length) % rows.length].focus()
+}
 
 // Handle quick select by number (1-9)
 function handleQuickSelect(index: number) {
@@ -154,28 +145,9 @@ function handleQuickSelect(index: number) {
   }
 }
 
-// Handle Enter key to select focused item
-function handleSelectFocused() {
-  if (activeTab.value === 'repos') {
-    const repo = getCurrentItem()
-    if (repo) {
-      handleSelectRepo(repo.name)
-    }
-  }
-}
-
-// Keyboard shortcuts for navigation
 useKeyboardShortcuts({
-  onNavigateUp: navigateUp,
-  onNavigateDown: navigateDown,
-  onSelectItem: handleSelectFocused,
   onQuickSelect: handleQuickSelect,
 })
-
-/** Loading timeout in milliseconds. Only the first-ever load of a repo runs
- * uncached; a large repo's listing can legitimately take tens of seconds, so
- * this is a safety net, not an expectation. */
-const LOADING_TIMEOUT_MS = 60000
 
 async function handleSelectRepo(name: string) {
   // Skip if already loading this repo
@@ -188,26 +160,17 @@ async function handleSelectRepo(name: string) {
   selectRepository(name)
   const wasCached = store.isRepoLoaded(name)
 
-  // Create a timeout promise that rejects after LOADING_TIMEOUT_MS
-  let timeoutId: ReturnType<typeof setTimeout> | null = null
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => reject(new Error('Request timed out')), LOADING_TIMEOUT_MS)
-  })
-
   try {
-    // Race between fetch and timeout
-    await Promise.race([fetchWorktrees({ silent: wasCached }), timeoutPromise])
+    // The backend owns the command deadline; keep this request pending until it settles.
+    await fetchWorktrees({ silent: wasCached })
   } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : 'Failed to load worktrees'
+    const errorMessage = toWtError(e).message
     // Show error toast on timeout or fetch failure
     toast.error(errorMessage)
     console.warn('[RepoList] handleSelectRepo failed:', errorMessage)
   } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId)
-    }
     // Ensure loading state is always cleared
-    loadingRepoName.value = null
+    if (loadingRepoName.value === name) loadingRepoName.value = null
   }
 }
 
@@ -281,7 +244,7 @@ async function handleRepair(repoName: string) {
       toast.error(`${repoName}: ${result.message || 'Repair failed'}`)
     }
   } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : 'Repair failed'
+    const errorMessage = toWtError(e).message
     toast.error(`${repoName}: ${errorMessage}`)
   } finally {
     repairingRepo.value = null
@@ -300,7 +263,7 @@ async function handleUnlock(repoName: string) {
       toast.error(`${repoName}: ${result.message || 'Unlock failed'}`)
     }
   } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : 'Unlock failed'
+    const errorMessage = toWtError(e).message
     toast.error(`${repoName}: ${errorMessage}`)
   } finally {
     unlockingRepo.value = null
@@ -317,7 +280,7 @@ async function handleGenerateReport(repoName: string) {
     const filename = filePath.split('/').pop() || 'report.md'
     toast.success(`Report saved to Desktop: ${filename}`)
   } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : 'Failed to generate report'
+    const errorMessage = toWtError(e).message
     toast.error(`${repoName}: ${errorMessage}`)
   } finally {
     generatingReport.value = null
@@ -330,10 +293,14 @@ async function handleRefreshRepo(repoName: string) {
   refreshingRepo.value = repoName
 
   try {
-    await fetchWorktrees()
+    await fetchWorktreesForRepo(repoName)
+    if (store.refreshErrors[repoName]) {
+      toast.error(`${repoName}: ${store.refreshErrors[repoName]}`)
+      return
+    }
     toast.success(`${repoName}: Refreshed`)
   } catch (e) {
-    const errorMessage = e instanceof Error ? e.message : 'Failed to refresh'
+    const errorMessage = toWtError(e).message
     toast.error(`${repoName}: ${errorMessage}`)
   } finally {
     refreshingRepo.value = null
@@ -471,7 +438,7 @@ onMounted(() => {
             <p class="text-2xs text-text-muted mb-2">Quick start:</p>
             <code class="text-2xs font-mono text-accent block">grove add &lt;repo&gt; &lt;branch&gt;</code>
           </div>
-          <a href="https://github.com/your-org/grove#getting-started" target="_blank"
+          <a href="https://github.com/withoutfanfare/grove/blob/main/docs/users/getting-started.md" target="_blank"
             class="inline-flex items-center gap-1 text-2xs text-accent hover:text-accent-hover mt-3 transition-colors">
             <span>View documentation</span>
             <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -500,7 +467,7 @@ onMounted(() => {
       <!-- Repository list -->
       <nav v-if="!loading && repositories.length > 0 && (filteredRepositories.length > 0 || !repoSearchQuery.trim())"
         class="flex-1 overflow-y-auto py-1.5 px-1.5"
-        aria-label="Repository list">
+        aria-label="Repository list" @keydown.up="moveRepoFocus($event, -1)" @keydown.down="moveRepoFocus($event, 1)">
 
         <!-- Grouped view (when groups exist) -->
         <template v-if="hasGroups">
@@ -562,7 +529,7 @@ onMounted(() => {
                 role="option"
                 :id="`repo-${repo.name}`"
                 :aria-selected="repo.name === selectedRepoName">
-                <SListRow
+                <SListRow data-repo-row
                   :selected="repo.name === selectedRepoName"
                   :disabled="loadingRepoName === repo.name"
                   :aria-label="`${repo.name}, ${repo.worktrees} worktree${repo.worktrees === 1 ? '' : 's'}`"
@@ -728,7 +695,7 @@ onMounted(() => {
               role="option"
               :id="`repo-${repo.name}`"
               :aria-selected="repo.name === selectedRepoName">
-              <SListRow
+              <SListRow data-repo-row
                 :selected="repo.name === selectedRepoName"
                 :disabled="loadingRepoName === repo.name"
                 :aria-label="`${repo.name}, ${repo.worktrees} worktree${repo.worktrees === 1 ? '' : 's'}`"
@@ -917,7 +884,7 @@ onMounted(() => {
             <div class="group px-3 py-2.5 rounded-lg bg-surface-overlay/50 hover:bg-surface-overlay transition-colors">
               <!-- Header - clickable to navigate to worktree -->
               <button class="flex items-start gap-2 w-full text-left"
-                @click="handleNavigateToRecent(recent.repo, recent.branch)">
+                @click="handleNavigateToRecent(recent.repo, recent.branch === '(detached)' ? recent.path : recent.branch)">
                 <!-- Status dot -->
                 <span :class="[
                   'mt-1.5 w-2 h-2 rounded-full flex-shrink-0 transition-colors',
@@ -927,7 +894,7 @@ onMounted(() => {
                 <!-- Content -->
                 <div class="flex-1 min-w-0">
                   <span class="block text-sm font-medium text-text-primary truncate">
-                    {{ recent.branch }}
+                    {{ recent.branch === '(detached)' ? recent.path : recent.branch }}
                   </span>
                   <span class="block text-[10px] leading-4 text-text-muted truncate mt-0.5">
                     {{ recent.repo }}

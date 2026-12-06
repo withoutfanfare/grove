@@ -35,6 +35,59 @@ describe('useKeyboardShortcuts focus gating', () => {
     }
   })
 
+  it.each(['Enter', 'ArrowDown', 'Escape'])('lets a focused control handle %s', key => {
+    const action = vi.fn()
+    const wrapper = mountWithShortcuts({ onSelectItem: action, onNavigateDown: action, onCloseModal: action })
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    const button = document.createElement('button')
+    dialog.append(button)
+    document.body.append(dialog)
+    button.focus()
+    const local = vi.fn()
+    button.addEventListener('keydown', local)
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+    try {
+      button.dispatchEvent(event)
+      expect(local).toHaveBeenCalledOnce()
+      expect(event.defaultPrevented).toBe(false)
+      expect(action).not.toHaveBeenCalled()
+    } finally {
+      dialog.remove()
+      wrapper.unmount()
+    }
+  })
+
+  it.each([['/', 'onFocusSearch'], ['j', 'onSelectNextWorktree']] as const)('runs %s while a button has focus', (key, handler) => {
+    const action = vi.fn()
+    const wrapper = mountWithShortcuts({ [handler]: action })
+    const button = document.body.appendChild(document.createElement('button'))
+    button.focus()
+    try {
+      button.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+      expect(action).toHaveBeenCalledOnce()
+    } finally {
+      button.remove()
+      wrapper.unmount()
+    }
+  })
+
+  it('preserves copying selected text when a worktree is focused', () => {
+    const wrapper = mountWithShortcuts({ onCopyPath: vi.fn(), onHasFocusedWorktree: () => true })
+    const node = document.body.appendChild(document.createTextNode('commit hash'))
+    const selection = window.getSelection()!
+    const range = document.createRange()
+    range.selectNodeContents(node)
+    selection.addRange(range)
+    try {
+      expect(dispatchKey({ key: 'c', metaKey: true })).toBe(false)
+    } finally {
+      selection.removeAllRanges()
+      node.remove()
+      wrapper.unmount()
+    }
+  })
+
   describe('copy (⌘C → onCopyPath)', () => {
     it('does not fire or preventDefault when no worktree is focused', () => {
       const onCopyPath = vi.fn()

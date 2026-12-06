@@ -13,6 +13,10 @@ import { isWtError } from '../types';
 
 export const useRepoConfigStore = defineStore('repoConfig', () => {
   // State
+  // No prototype, so a repository named like an Object method ("constructor") has no rules until loaded.
+  const protectedBranches = ref<Record<string, string[]>>(Object.create(null));
+  let lastRead = 0;
+  const latestByRepo = new Map<string, object>();
   const effectiveConfig = ref<Config | null>(null);
   const configFiles = ref<ConfigFileMeta[]>([]);
   const openFile = ref<ConfigFileContents | null>(null);
@@ -37,18 +41,41 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
 
   // Actions
   async function loadEffectiveConfig(repoName?: string): Promise<void> {
+    const read = ++lastRead;
+    const token = {};
+    if (repoName) latestByRepo.set(repoName, token);
+    effectiveConfig.value = null;
     loading.value = true;
     error.value = null;
     try {
-      effectiveConfig.value = await invoke<Config>('get_config', {
+      const config = await invoke<Config>('get_config', {
         repoName: repoName ?? null,
       });
+      if (repoName && latestByRepo.get(repoName) === token) {
+        if (config?.protected_branches) protectedBranches.value[repoName] = config.protected_branches;
+        else delete protectedBranches.value[repoName];
+      }
+      if (read === lastRead) effectiveConfig.value = config;
     } catch (e) {
-      error.value = isWtError(e) ? e : { code: 'UNKNOWN', message: String(e) };
+      if (repoName && latestByRepo.get(repoName) === token) delete protectedBranches.value[repoName];
+      if (read === lastRead) error.value = isWtError(e) ? e : { code: 'UNKNOWN', message: String(e) };
       throw e;
     } finally {
-      loading.value = false;
+      if (read === lastRead) loading.value = false;
     }
+  }
+
+  /** A global or project edit can change any repository's rules: re-read every one read so far, including failed or in-flight reads. */
+  async function reloadProtectedBranches(): Promise<void> {
+    await Promise.all([...new Set([...Object.keys(protectedBranches.value), ...latestByRepo.keys()])].map(async (repoName) => {
+      const token = {};
+      latestByRepo.set(repoName, token);
+      const config = await invoke<Config>('get_config', { repoName }).catch(() => undefined);
+      if (latestByRepo.get(repoName) !== token) return;
+      // A failed read leaves the rules unavailable, which blocks selection, as loadEffectiveConfig does.
+      if (config?.protected_branches) protectedBranches.value[repoName] = config.protected_branches;
+      else delete protectedBranches.value[repoName];
+    }));
   }
 
   async function loadConfigFiles(repoName?: string): Promise<void> {
@@ -99,6 +126,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
       });
       // Reload the file to get updated metadata
       await openConfigFile(layer, repoName);
+      if (layer !== 'repo') await reloadProtectedBranches();
       // Also refresh the effective config (with repo context for proper resolution)
       await loadEffectiveConfig(repoName);
     } catch (e) {
@@ -123,6 +151,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
         updates,
       });
       openFile.value = contents;
+      if (layer !== 'repo') await reloadProtectedBranches();
       // Also refresh the effective config (with repo context for proper resolution)
       await loadEffectiveConfig(repoName);
       return contents;
@@ -143,6 +172,9 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
   }
 
   function reset(): void {
+    lastRead++;
+    latestByRepo.clear();
+    protectedBranches.value = Object.create(null);
     effectiveConfig.value = null;
     configFiles.value = [];
     openFile.value = null;
@@ -154,6 +186,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
   return {
     // State
     effectiveConfig,
+    protectedBranches,
     configFiles,
     openFile,
     loading,
@@ -166,6 +199,7 @@ export const useRepoConfigStore = defineStore('repoConfig', () => {
     repoConfig,
     // Actions
     loadEffectiveConfig,
+    reloadProtectedBranches,
     loadConfigFiles,
     openConfigFile,
     saveConfigFile,

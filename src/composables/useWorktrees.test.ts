@@ -3,6 +3,10 @@ import { setActivePinia, createPinia } from 'pinia'
 import { useWorktrees } from './useWorktrees'
 import { useWorktreeStore } from '@/stores'
 import { mockTauriInvoke, resetTauriMocks } from '@/test/setup'
+import { useOverviewStore } from '@/stores/overview'
+import { flushPromises } from '@vue/test-utils'
+import { ask } from '@tauri-apps/plugin-dialog'
+import { useToast } from './useToast'
 
 const TRAY_REFRESH_DEBOUNCE_MS = 500
 
@@ -95,6 +99,62 @@ describe('useWorktrees', () => {
     })
   })
 
+  it('refreshes the mutated repository cache after the user switches away', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'one', worktrees: 1 }, { name: 'two', worktrees: 0 }])
+    store.selectRepository('one')
+    const row = { path: '/one/x', branch: 'x', sha: '1', ahead: 0, behind: 0, dirty: false }
+    let finish!: () => void
+    mockTauriInvoke.mockImplementation(async command => {
+      if (command === 'pull_worktree') {
+        await new Promise<void>(resolve => { finish = resolve })
+        return { success: true }
+      }
+      return [row]
+    })
+    const pull = useWorktrees().pullWorktree('one', 'x')
+    store.selectRepository('two')
+    finish()
+    await pull
+    expect(store.getCachedWorktrees('one')).toEqual([row])
+    expect(store.worktrees).toEqual([])
+  })
+
+  it('does not repopulate a reset cache from an earlier listing', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'reset', worktrees: 1 }])
+    store.selectRepository('reset')
+    let release!: () => void
+    mockTauriInvoke.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve([]) }))
+    const listing = useWorktrees().fetchWorktrees()
+    store.reset()
+    release()
+    await listing
+    expect(store.isRepoLoaded('reset')).toBe(false)
+    expect(store.observedAt).toEqual({})
+  })
+
+  it('keeps a visible fetch loading after a concurrent failed removal', async () => {
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'load', worktrees: 1 }])
+    store.selectRepository('load')
+    let release!: () => void
+    mockTauriInvoke.mockImplementation(async command => {
+      if (command === 'get_worktree_status') {
+        await new Promise<void>(resolve => { release = resolve })
+        return []
+      }
+      throw { code: 'COMMAND_FAILED', message: 'Busy' }
+    })
+    const api = useWorktrees()
+    const listing = api.fetchWorktrees()
+    await api.removeWorktree({ repo: 'load', branch: 'topic' })
+    const loading = store.loadingWorktrees
+    release()
+    await listing
+    expect(loading).toBe(true)
+  })
+
   describe('silent revalidation', () => {
     it('never toggles loadingWorktrees but still reconciles via setWorktrees', async () => {
       const resolved = [
@@ -120,8 +180,62 @@ describe('useWorktrees', () => {
 
       expect(setLoadingSpy).not.toHaveBeenCalledWith(true)
       expect(setLoadingSpy).not.toHaveBeenCalledWith(false)
-      expect(setWorktreesSpy).toHaveBeenCalledWith(resolved)
+      expect(setWorktreesSpy).toHaveBeenCalledWith(resolved, 'my-repo')
       expect(store.worktrees).toEqual(resolved)
+    })
+
+    it('a fetch for a repo the user left does not clear the next repo\'s loading state', async () => {
+      const release: Record<string, () => void> = {}
+      mockTauriInvoke.mockImplementation((command: string, args?: { repoName?: string }) => {
+        if (command === 'get_worktree_status') {
+          return new Promise((resolve) => { release[args!.repoName!] = () => resolve([]) })
+        }
+        return Promise.resolve(undefined)
+      })
+      const store = useWorktreeStore()
+      store.setRepositories([{ name: 'repo-a', worktrees: 1 }, { name: 'repo-b', worktrees: 1 }])
+      const { fetchWorktrees } = useWorktrees()
+
+      store.selectRepository('repo-a')
+      const a = fetchWorktrees()
+      store.selectRepository('repo-b')
+      const b = fetchWorktrees()
+
+      release['repo-a']()
+      await a
+      expect(store.loadingWorktrees).toBe(true)
+
+      release['repo-b']()
+      await b
+      expect(store.loadingWorktrees).toBe(false)
+    })
+
+    it('returning to a repo whose fetch is in flight stops loading when that fetch lands', async () => {
+      const release: Record<string, () => void> = {}
+      mockTauriInvoke.mockImplementation((command: string, args?: { repoName?: string }) => {
+        if (command === 'get_worktree_status') {
+          return new Promise((resolve) => { release[args!.repoName!] = () => resolve([]) })
+        }
+        return Promise.resolve(undefined)
+      })
+      const store = useWorktreeStore()
+      store.setRepositories([{ name: 'repo-a', worktrees: 1 }, { name: 'repo-b', worktrees: 1 }])
+      const { fetchWorktrees } = useWorktrees()
+
+      store.selectRepository('repo-a')
+      const a = fetchWorktrees()
+      store.selectRepository('repo-b')
+      const b = fetchWorktrees()
+      store.selectRepository('repo-a')
+      void fetchWorktrees()
+
+      release['repo-a']()
+      await a
+      expect(store.loadingWorktrees).toBe(false)
+
+      release['repo-b']()
+      await b
+      expect(store.loadingWorktrees).toBe(false)
     })
 
     it('toggles loadingWorktrees when not silent', async () => {
@@ -163,6 +277,7 @@ describe('useWorktrees', () => {
 
       expect(setErrorSpy).not.toHaveBeenCalled()
       expect(store.error).toBeNull()
+      expect(store.refreshErrors?.['my-repo']).toContain('transient hiccup')
     })
 
     it('surfaces an error banner when a non-silent fetch fails', async () => {
@@ -180,6 +295,73 @@ describe('useWorktrees', () => {
 
       expect(setErrorSpy).toHaveBeenCalled()
       expect(store.error?.code).toBe('FETCH_FAILED')
+    })
+  })
+
+  describe('removal reconciliation', () => {
+    const rows = [
+      { path: '/repo/envguard', branch: 'fix/deploy-env-guard', dirty: false, ahead: 0, behind: 0, sha: 'abc' },
+      { path: '/repo/retained', branch: 'feature/retained', dirty: false, ahead: 0, behind: 0, sha: 'def' },
+    ]
+
+    function seedRows() {
+      const store = useWorktreeStore()
+      store.setRepositories([{ name: 'my-repo', worktrees: 2 }])
+      store.selectRepository('my-repo')
+      store.setWorktrees(rows)
+      store.setSelection(rows.map(row => row.path))
+      useOverviewStore().setWorktreeSnapshot('my-repo', rows, 123)
+      return store
+    }
+
+    afterEach(() => useWorktrees().cleanup())
+
+    it('retires an absent single target from visible and persisted caches without reporting success', async () => {
+      const store = seedRows()
+      const error = { code: 'WORKTREE_NOT_FOUND', message: 'No matching worktree registered' }
+      mockTauriInvoke.mockRejectedValue(error)
+
+      const result = await useWorktrees().removeWorktree({ repo: 'my-repo', branch: rows[0].branch })
+
+      expect(result).toBeNull()
+      expect(store.error).toEqual(error)
+      expect(store.worktrees).toEqual([rows[1]])
+      expect(store.getCachedWorktrees('my-repo')).toEqual([rows[1]])
+      expect([...store.selectedPaths]).toEqual([rows[1].path])
+      expect(useOverviewStore().snapshots['my-repo'].worktrees).toEqual([rows[1]])
+    })
+
+    it('keeps blocked targets while retiring confirmed absent batch rows even if refresh fails', async () => {
+      const store = seedRows()
+      mockTauriInvoke.mockResolvedValue({ repo: 'my-repo', worktrees: [
+        { branch: rows[0].branch, success: false, branch_deleted: false, error_code: 'WORKTREE_NOT_FOUND', message: 'No matching worktree registered' },
+        { branch: rows[1].branch, success: false, branch_deleted: false, error_code: 'REMOVAL_BLOCKED', message: 'Live agent session' },
+      ], summary: { total: 2, succeeded: 0, failed: 2, cancelled: 0 } })
+
+      await useWorktrees().removeSelectedWorktrees('my-repo', rows.map(row => row.branch), { deleteBranch: false, dropDb: false, skipBackup: false })
+
+      expect(store.worktrees).toEqual([rows[1]])
+      expect([...store.selectedPaths]).toEqual([rows[1].path])
+    })
+
+    it('waits for a post-removal listing and discards an older in-flight capture', async () => {
+      const store = seedRows()
+      const reads: Array<(rows: typeof store.worktrees) => void> = []
+      mockTauriInvoke.mockImplementation((command: string) => command === 'get_worktree_status'
+        ? new Promise(resolve => reads.push(resolve))
+        : Promise.resolve({ result: { success: true, path: rows[0].path }, hooks: [] }))
+      const api = useWorktrees()
+      const oldRead = api.fetchWorktrees()
+      let settled = false
+      const removal = api.removeWorktree({ repo: 'my-repo', branch: rows[0].branch }).then(() => { settled = true })
+      await flushPromises()
+      reads[0](rows)
+      await flushPromises()
+      expect(store.worktrees).toEqual([rows[1]])
+      expect(settled).toBe(false)
+      reads[1]([rows[1]])
+      await Promise.all([oldRead, removal])
+      expect(settled).toBe(true)
     })
   })
 
@@ -246,5 +428,38 @@ describe('useWorktrees', () => {
       )
       expect(trayCalls).toHaveLength(1)
     })
+  })
+})
+
+describe('review fixes (30 Nov 2026)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    resetTauriMocks()
+  })
+
+  it('reports a failed unlock prompt instead of doing nothing', async () => {
+    vi.mocked(ask).mockRejectedValueOnce(new Error('dialog unavailable'))
+    const { toasts } = useToast()
+    toasts.value = []
+    const { setWorktreeLock } = useWorktrees()
+    expect(await setWorktreeLock('demo', 'topic', false)).toBe(false)
+    expect(toasts.value.some(t => t.variant === 'error' && t.message.includes('dialog unavailable'))).toBe(true)
+    expect(mockTauriInvoke.mock.calls.some(([command]) => command === 'set_worktree_lock')).toBe(false)
+  })
+
+  it('drops a queued refresh when the cache is reset before it fires', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useWorktreeStore()
+      store.setRepositories([{ name: 'gone', worktrees: 1 }])
+      mockTauriInvoke.mockResolvedValue([])
+      useWorktrees().fetchWorktreesDebounced('gone')
+      store.reset()
+      await vi.runAllTimersAsync()
+      expect(mockTauriInvoke.mock.calls.some(([command]) => command === 'get_worktree_status')).toBe(false)
+      expect(store.isRepoLoaded('gone')).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

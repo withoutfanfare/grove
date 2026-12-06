@@ -3,6 +3,7 @@ import { setActivePinia, createPinia } from 'pinia'
 import { useWorktreeSelection } from './useWorktreeSelection'
 import { useWorktreeStore } from '../stores'
 import { useRepoConfigStore } from '../stores/repoConfig'
+import { mockTauriInvoke } from '@/test/setup'
 import type { Worktree } from '../types'
 
 const mk = (path: string, branch: string, dirty = false): Worktree => ({
@@ -20,9 +21,13 @@ describe('useWorktreeSelection', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     const repoConfig = useRepoConfigStore()
-    repoConfig.effectiveConfig = {
-      protected_branches: ['main', 'release/*'],
-    } as any
+    useWorktreeStore().setRepositories([{ name: 'demo', worktrees: 4 }])
+    useWorktreeStore().selectRepository('demo')
+    repoConfig.protectedBranches.demo = ['main', 'release/*']
+  })
+
+  it('treats a repository named like an Object method as having no rules loaded', () => {
+    expect(useWorktreeSelection().unselectableReason(list[0], 'constructor')).toBe('Branch protection unavailable')
   })
 
   it('marks protected worktrees unselectable but lets detached ones be selected', () => {
@@ -33,9 +38,44 @@ describe('useWorktreeSelection', () => {
     expect(sel.isSelectable(list[3])).toBe(true)
   })
 
+  it('never uses repository or global patterns from another config load', async () => {
+    const config = useRepoConfigStore()
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'a', worktrees: 1 }, { name: 'b', worktrees: 1 }])
+    store.selectRepository('a')
+    const sel = useWorktreeSelection()
+    mockTauriInvoke.mockResolvedValueOnce({ protected_branches: ['main'] })
+    await config.loadEffectiveConfig('a')
+    mockTauriInvoke.mockResolvedValueOnce({ protected_branches: [] })
+    await config.loadEffectiveConfig()
+    expect(sel.isSelectable(list[1])).toBe(false)
+    store.selectRepository('b')
+    mockTauriInvoke.mockRejectedValueOnce(new Error('unavailable'))
+    await expect(config.loadEffectiveConfig('b')).rejects.toThrow('unavailable')
+    expect(sel.unselectableReason(list[0])).toMatch(/unavailable/i)
+  })
+
+  it('re-reads cached rules after a global edit', async () => {
+    const sel = useWorktreeSelection()
+    expect(sel.isSelectable(list[0])).toBe(true)
+    mockTauriInvoke.mockResolvedValueOnce({ protected_branches: ['main', 'feature/*'] })
+    await useRepoConfigStore().reloadProtectedBranches()
+    expect(mockTauriInvoke).toHaveBeenCalledWith('get_config', { repoName: 'demo' })
+    expect(sel.isSelectable(list[0])).toBe(false)
+  })
+
   it('ignores toggle on unselectable worktrees', () => {
     const sel = useWorktreeSelection()
     sel.toggle(list[1], {}, list)
+    expect(sel.selectionCount.value).toBe(0)
+  })
+
+  it('lets a selected row that became locked be deselected', () => {
+    const sel = useWorktreeSelection()
+    sel.toggle(list[0], {}, list)
+    const locked = { ...list[0], locked: true }
+    expect(sel.isSelectable(locked)).toBe(false)
+    sel.toggle(locked, {}, list)
     expect(sel.selectionCount.value).toBe(0)
   })
 

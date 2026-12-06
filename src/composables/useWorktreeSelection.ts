@@ -4,7 +4,7 @@ import { useRepoConfigStore } from '../stores/repoConfig'
 import type { Worktree } from '../types'
 
 /** True if `branch` matches any protected pattern (exact or `*` glob). */
-function matchesProtected(branch: string, patterns: string[]): boolean {
+export function matchesProtected(branch: string, patterns: string[]): boolean {
   return patterns.some((pattern) => {
     if (pattern === branch) return true
     const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')
@@ -28,8 +28,11 @@ export function useWorktreeSelection() {
   }
 
   /** Reason a worktree cannot be batch-selected, or null if it can. */
-  function unselectableReason(wt: Worktree): string | null {
-    const patterns = repoConfig.effectiveConfig?.protected_branches ?? []
+  function unselectableReason(wt: Worktree, repo = store.selectedRepoName): string | null {
+    if (wt.locked) return 'Locked - unlock it to delete'
+    if (!wt.branch) return null
+    const patterns = repo ? repoConfig.protectedBranches[repo] : undefined
+    if (!patterns) return 'Branch protection unavailable'
     if (matchesProtected(wt.branch, patterns)) return 'Protected — delete individually'
     return null
   }
@@ -40,7 +43,11 @@ export function useWorktreeSelection() {
 
   /** Toggle a worktree; shift extends a range against the ordered (filtered) list. */
   function toggle(wt: Worktree, opts: { shift?: boolean }, ordered: Worktree[]): void {
-    if (!isSelectable(wt)) return
+    if (!isSelectable(wt)) {
+      // A row locked or protected after it was selected can still be dropped.
+      if (store.selectedPaths.has(wt.path)) store.toggleSelection(wt.path)
+      return
+    }
     if (opts.shift && store.lastSelectedPath) {
       const selectablePaths = ordered.filter(isSelectable).map((w) => w.path)
       store.selectRange(wt.path, selectablePaths)

@@ -151,7 +151,12 @@ fn is_sensitive_key(key: &str) -> bool {
 /// Get the path to the global config file (~/.groverc).
 pub fn get_global_config_path() -> Result<PathBuf, WtError> {
     let home = get_home_dir()?;
-    Ok(home.join(".groverc"))
+    Ok(selected_global_path(&home, std::env::var_os("GROVE_CONFIG")))
+}
+
+fn selected_global_path(home: &std::path::Path, selected: Option<std::ffi::OsString>) -> PathBuf {
+    selected.filter(|value| !value.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".groverc"))
 }
 
 /// Get the path to the project config file ($HERD_ROOT/.groveconfig).
@@ -214,7 +219,6 @@ pub fn get_config_files(
 /// - KEY=value
 /// - KEY="value with spaces"
 /// - KEY='value with spaces'
-/// - export KEY=value
 /// - # comments
 /// - Inline comments after values
 pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
@@ -243,12 +247,6 @@ pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
             continue;
         }
 
-        // Handle 'export' prefix
-        let working_line = working_line
-            .strip_prefix("export ")
-            .unwrap_or(working_line)
-            .trim();
-
         // Parse KEY=VALUE
         if let Some(eq_pos) = working_line.find('=') {
             let key = working_line[..eq_pos].trim().to_string();
@@ -257,7 +255,7 @@ pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
             // Parse the value, handling quotes
             let value = parse_config_value(&raw_value);
 
-            if !key.is_empty() {
+            if !key.is_empty() && !key.contains(char::is_whitespace) {
                 entries.push(ConfigEntry {
                     key: key.clone(),
                     value,
@@ -277,27 +275,36 @@ pub fn parse_config_file(content: &str) -> Vec<ConfigEntry> {
 fn parse_config_value(raw: &str) -> String {
     let trimmed = raw.trim();
 
-    // Handle inline comments (but not inside quotes)
-    let value_part = if let Some(stripped) = trimmed.strip_prefix('"') {
-        // Double-quoted: find matching close quote
-        if let Some(end) = stripped.find('"') {
-            &stripped[..end]
-        } else {
-            trimmed.trim_matches('"')
+    let mut chars = trimmed.chars().peekable();
+    if let Some(quote @ ('"' | '\'')) = chars.peek().copied() {
+        chars.next();
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            if c == quote { break; }
+            if c == '\\' && chars.peek().is_some_and(|&next| next == quote || next == '\\') {
+                value.push(chars.next().unwrap());
+            } else {
+                value.push(c);
+            }
         }
-    } else if let Some(stripped) = trimmed.strip_prefix('\'') {
-        // Single-quoted: find matching close quote
-        if let Some(end) = stripped.find('\'') {
-            &stripped[..end]
-        } else {
-            trimmed.trim_matches('\'')
-        }
-    } else {
-        // Unquoted: strip inline comment
-        trimmed.split('#').next().unwrap_or(trimmed).trim()
-    };
+        return value;
+    }
+    let mut previous_space = raw.starts_with(char::is_whitespace);
+    for (offset, c) in trimmed.char_indices() {
+        if c == '#' && previous_space { return trimmed[..offset].trim_end().to_string(); }
+        previous_space = c.is_whitespace();
+    }
+    trimmed.to_string()
+}
 
-    value_part.to_string()
+fn format_config_value(value: &str) -> Result<String, WtError> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(WtError::new("INVALID_INPUT", "Config values must fit on a single line"));
+    }
+    if value.contains(['"', '\'', '#', '=', '\\']) || value.contains(char::is_whitespace) {
+        return Ok(format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")));
+    }
+    Ok(value.to_string())
 }
 
 // ============================================================================
@@ -384,19 +391,21 @@ pub fn write_config_file(
     
     // For existing files, validate the canonical path
     // For new files, validate the parent directory
-    if path.exists() {
+    let path = if path.exists() || path.is_symlink() {
         let canonical = path.canonicalize().map_err(|e| {
             WtError::new("IO_ERROR", format!("Failed to canonicalize path: {}", e))
         })?;
         ensure_within_any_root(&canonical, &roots)?;
-    } else if let Some(parent) = path.parent() {
-        if parent.exists() {
+        canonical
+    } else {
+        if let Some(parent) = path.parent().filter(|p| p.exists()) {
             let canonical_parent = parent.canonicalize().map_err(|e| {
                 WtError::new("IO_ERROR", format!("Failed to canonicalize parent: {}", e))
             })?;
             ensure_within_any_root(&canonical_parent, &roots)?;
         }
-    }
+        path
+    };
 
     // Write with restrictive permissions (0600) and backup
     write_text_file_atomic(&path, content, 0o600, true)?;
@@ -478,21 +487,7 @@ pub fn update_config_keys(
 
                 match &update.value {
                     Some(new_value) => {
-                        // Update the value, preserving export and uncommenting if needed
-                        let has_export = line.contains("export ");
-                        let prefix = if has_export { "export " } else { "" };
-                        
-                        // Quote the value if it contains spaces or special chars
-                        let formatted_value = if new_value.contains(' ') 
-                            || new_value.contains('#')
-                            || new_value.contains('=')
-                        {
-                            format!("\"{}\"", new_value)
-                        } else {
-                            new_value.clone()
-                        };
-                        
-                        *line = format!("{}{}={}", prefix, key, formatted_value);
+                        *line = format!("{}={}", key, format_config_value(new_value)?);
                     }
                     None => {
                         // Comment out the line if not already commented
@@ -511,15 +506,7 @@ pub fn update_config_keys(
     for update in updates {
         if !keys_updated.contains(&update.key) {
             if let Some(value) = &update.value {
-                let formatted_value = if value.contains(' ') 
-                    || value.contains('#')
-                    || value.contains('=')
-                {
-                    format!("\"{}\"", value)
-                } else {
-                    value.clone()
-                };
-                lines.push(format!("{}={}", update.key, formatted_value));
+                lines.push(format!("{}={}", update.key, format_config_value(value)?));
             }
         }
     }
@@ -552,7 +539,8 @@ pub fn update_config_keys(
 ///   DB_USER               → database.user
 ///   GROVE_URL_SUBDOMAIN   → url_subdomain
 ///   HERD_ROOT             → herd_root
-pub fn apply_config_entries(config: &mut crate::types::Config, entries: &[ConfigEntry]) {
+#[cfg(test)]
+fn apply_config_entries(config: &mut crate::types::Config, entries: &[ConfigEntry]) {
     for entry in entries {
         // Skip commented-out entries — they don't contribute to resolved config
         if entry.commented {
@@ -603,46 +591,9 @@ pub fn apply_config_entries(config: &mut crate::types::Config, entries: &[Config
 }
 
 /// Parse a string as a boolean (true/1/yes → true, everything else → false).
+#[cfg(test)]
 fn parse_bool(value: &str) -> bool {
     matches!(value.to_lowercase().as_str(), "true" | "1" | "yes")
-}
-
-/// Read all config layers and overlay entries onto a Config struct.
-///
-/// Reads global, project (if herd_root available), and repo (if repo_name provided)
-/// config files in order, applying non-commented entries from each layer.
-/// Later layers override earlier ones, matching the CLI's own precedence:
-/// global → project → repo.
-pub fn apply_all_config_layers(
-    config: &mut crate::types::Config,
-    repo_name: Option<&str>,
-) -> Result<(), WtError> {
-    log::debug!("Resolving config layers (repo: {:?})", repo_name);
-    let herd_root = config.herd_root.clone();
-
-    // Layer 1: Global (~/.groverc)
-    if let Ok(global) = read_config_file(ConfigLayer::Global, None, None) {
-        log::debug!("Applied {} global config entries", global.entries.len());
-        apply_config_entries(config, &global.entries);
-    }
-
-    // Layer 2: Project ($HERD_ROOT/.groveconfig)
-    if let Some(ref herd) = herd_root {
-        if let Ok(project) = read_config_file(ConfigLayer::Project, Some(herd), None) {
-            log::debug!("Applied {} project config entries", project.entries.len());
-            apply_config_entries(config, &project.entries);
-        }
-    }
-
-    // Layer 3: Repo ($HERD_ROOT/<repo>.git/.groveconfig)
-    if let (Some(ref herd), Some(repo)) = (&herd_root, repo_name) {
-        if let Ok(repo_cfg) = read_config_file(ConfigLayer::Repo, Some(herd), Some(repo)) {
-            log::debug!("Applied {} repo config entries for '{}'", repo_cfg.entries.len(), repo);
-            apply_config_entries(config, &repo_cfg.entries);
-        }
-    }
-
-    Ok(())
 }
 
 // ============================================================================
@@ -652,6 +603,26 @@ pub fn apply_all_config_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_config_edits_preserve_the_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings");
+        let link = dir.path().join(".groveconfig");
+        std::fs::write(&target, "DEFAULT_BASE=old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_config_file(ConfigLayer::Project, dir.path().to_str(), None, "DEFAULT_BASE=main").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "DEFAULT_BASE=main");
+    }
+
+    #[test]
+    fn selected_config_file_is_the_edit_target() {
+        let home = std::path::Path::new("/fixture/home");
+        assert_eq!(selected_global_path(home, Some("/fixture/selected.rc".into())), PathBuf::from("/fixture/selected.rc"));
+        assert_eq!(selected_global_path(home, None), home.join(".groverc"));
+        assert_eq!(selected_global_path(home, Some("".into())), home.join(".groverc"));
+    }
 
     #[test]
     fn test_parse_config_simple() {
@@ -665,6 +636,19 @@ DB_CREATE=true
         assert_eq!(entries[0].value, "origin/staging");
         assert_eq!(entries[1].key, "DB_CREATE");
         assert_eq!(entries[1].value, "true");
+    }
+
+    #[test]
+    fn config_values_round_trip_hashes_quotes_and_backslashes() {
+        assert_eq!(parse_config_value("a#b  # comment"), "a#b");
+        assert_eq!(parse_config_value(" # use the default"), "");
+        assert_eq!(parse_config_value("#abc"), "#abc");
+        assert_eq!(parse_config_value(r#""a\"b" # comment"#), r#"a"b"#);
+        let dir = tempfile::tempdir().unwrap();
+        let value = r#"a # b "quoted" \path"#;
+        let config = update_config_keys(ConfigLayer::Project, dir.path().to_str(), None,
+            &[ConfigKeyUpdate { key: "DEFAULT_EDITOR".into(), value: Some(value.into()) }]).unwrap();
+        assert_eq!(config.entries[0].value, value);
     }
 
     #[test]
@@ -684,9 +668,7 @@ SINGLE_QUOTED='value with spaces'
     fn test_parse_config_export() {
         let content = "export MY_VAR=value";
         let entries = parse_config_file(content);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].key, "MY_VAR");
-        assert_eq!(entries[0].value, "value");
+        assert!(entries.is_empty());
     }
 
     #[test]

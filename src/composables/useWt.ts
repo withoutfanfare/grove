@@ -12,10 +12,14 @@ import type {
   RemoveWorktreeOptions,
   PullResult,
   SyncResult,
+  WorktreeLockResult,
   RecentWorktree,
   BranchesResult,
   HealthResult,
-  PruneResult,
+  PrunePlan,
+  PruneExecution,
+  RemovalPreflight,
+  BuildInfo,
   PullAllResult,
   ResumableOperationSummary,
   CloneResult,
@@ -32,6 +36,7 @@ import type {
   ServicesStatusResult,
 } from '../types';
 import { isWtError } from '../types';
+import { useWorktreeStore } from '../stores/worktrees';
 
 /**
  * Low-level wrapper for Tauri invoke calls to the grove backend.
@@ -39,24 +44,36 @@ import { isWtError } from '../types';
  */
 export function useWt() {
   /**
-   * Check if the grove CLI is available on the system
+   * Check that the bundled grove CLI starts. Resolves true, or rejects with
+   * the backend's WtError so the real reason reaches the user.
    */
   async function checkWtAvailable(): Promise<boolean> {
+    let ok: boolean;
     try {
-      return await invoke<boolean>('check_wt_available');
-    } catch {
-      return false;
+      ok = await invoke<boolean>('check_wt_available');
+    } catch (error) {
+      throw toWtError(error);
     }
+    if (!ok) {
+      // Older backends answer a bare false with no reason
+      throw { code: 'COMMAND_FAILED', message: 'The bundled CLI check failed without giving a reason.' } satisfies WtError;
+    }
+    return true;
   }
 
   /**
    * Get the grove CLI version string
    */
-  async function getWtVersion(): Promise<string | null> {
+  /** Exact app and bundled-CLI build identity */
+  async function getBuildInfo(): Promise<BuildInfo> {
+    return await invoke<BuildInfo>('get_build_info');
+  }
+
+  async function getWtVersion(): Promise<string> {
     try {
       return await invoke<string>('get_wt_version');
-    } catch {
-      return null;
+    } catch (error) {
+      throw toWtError(error);
     }
   }
 
@@ -162,6 +179,7 @@ export function useWt() {
       deleteBranch: options.deleteBranch ?? false,
       dropDb: options.dropDb ?? false,
       skipBackup: options.skipBackup ?? false,
+      keepIgnored: options.keepIgnored ?? false,
       force: options.force ?? false,
     });
   }
@@ -265,28 +283,42 @@ export function useWt() {
     });
   }
 
-  /**
-   * Prune stale worktree refs and merged branches
-   */
-  async function pruneRepo(repoName: string, force?: boolean): Promise<PruneResult> {
-    return await invoke<PruneResult>('prune_repo', {
-      repoName,
-      force: force ?? false,
-    });
+  /** Read-only exact branch clean-up plan; the backend keeps it under plan_id */
+  async function getPrunePlan(repoName: string): Promise<PrunePlan> {
+    return await invoke<PrunePlan>('get_prune_plan', { repoName });
+  }
+
+  /** Delete only the confirmed branches of that plan; the CLI re-checks each one */
+  async function pruneRepoConfirmed(repoName: string, branches: string[], planId: string): Promise<PruneExecution> {
+    return await invoke<PruneExecution>('prune_repo_confirmed', { repoName, branches, planId });
+  }
+
+  /** Read-only removal checks (same gate rm re-runs); unknown means blocked */
+  async function getRemovalPreflight(
+    repoName: string,
+    branch: string,
+    deleteBranch: boolean,
+    dropDb: boolean,
+    allowProtected?: boolean,
+    noBackup = false,
+    keepIgnored = false
+  ): Promise<RemovalPreflight> {
+    return await invoke<RemovalPreflight>('get_removal_preflight', { repoName, branch, deleteBranch, dropDb, allowProtected, noBackup, keepIgnored });
   }
 
   /**
    * Pull all worktrees in a repository
    */
-  async function pullAllWorktrees(repoName: string): Promise<PullAllResult> {
-    return await invoke<PullAllResult>('pull_all_worktrees', { repoName });
+  /** expectedTargets: the confirmed [label, path] of each worktree; the pull is refused if any changed. */
+  async function pullAllWorktrees(repoName: string, operationId?: string, expectedTargets?: [string, string][]): Promise<PullAllResult> {
+    return await invoke<PullAllResult>('pull_all_worktrees', { repoName, operationId, expectedTargets });
   }
 
   /**
    * Pull selected worktrees in a repository (for retry functionality)
    */
-  async function pullSelectedWorktrees(repoName: string, branches: string[]): Promise<PullAllResult> {
-    return await invoke<PullAllResult>('pull_selected_worktrees', { repoName, branches });
+  async function pullSelectedWorktrees(repoName: string, branches: string[], paths: string[], operationId?: string): Promise<PullAllResult> {
+    return await invoke<PullAllResult>('pull_selected_worktrees', { repoName, branches, paths, operationId });
   }
 
   /**
@@ -295,7 +327,8 @@ export function useWt() {
   async function removeSelectedWorktrees(
     repoName: string,
     branches: string[],
-    options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean }
+    options: { deleteBranch: boolean; dropDb: boolean; skipBackup: boolean; keepIgnored?: boolean },
+    operationId?: string
   ): Promise<RemoveSelectedResult> {
     return await invoke<RemoveSelectedResult>('remove_selected_worktrees', {
       repoName,
@@ -303,14 +336,16 @@ export function useWt() {
       deleteBranch: options.deleteBranch,
       dropDb: options.dropDb,
       skipBackup: options.skipBackup,
+      keepIgnored: options.keepIgnored ?? false,
+      operationId,
     });
   }
 
   /**
-   * Cancel the current long-running operation
+   * Cancel one long-running operation by the ID the frontend gave it
    */
-  async function cancelOperation(): Promise<void> {
-    await invoke<void>('cancel_operation');
+  async function cancelOperation(operationId: string): Promise<void> {
+    await invoke<void>('cancel_operation', { operationId });
   }
 
   // ============================================================================
@@ -359,8 +394,12 @@ export function useWt() {
    * Start watching a repository's worktrees for changes.
    * Emits `worktree_changed` events when changes are detected.
    */
-  async function startWatchingRepo(repoName: string): Promise<void> {
-    await invoke('start_watching', { repoName });
+  async function setTrayBadge(count: number): Promise<void> {
+    await invoke('set_tray_badge', { count });
+  }
+
+  async function startWatchingRepo(repoName: string, paths: string[]): Promise<void> {
+    await invoke('start_watching', { repoName, paths });
   }
 
   /**
@@ -406,6 +445,15 @@ export function useWt() {
   /**
    * Unlock a repository (remove stale lock files)
    */
+  async function setWorktreeLock(
+    repo: string,
+    branch: string,
+    locked: boolean,
+    reason?: string
+  ): Promise<WorktreeLockResult> {
+    return await invoke<WorktreeLockResult>('set_worktree_lock', { repo, branch, locked, reason: reason ?? null });
+  }
+
   async function unlockRepository(repoName: string): Promise<UnlockResult> {
     return await invoke<UnlockResult>('unlock_repository', { repoName });
   }
@@ -509,7 +557,15 @@ export function useWt() {
    * Run git fetch for a repository
    */
   async function fetchRepo(repoName: string): Promise<void> {
-    await invoke<void>('fetch_repo', { repoName });
+    const store = useWorktreeStore();
+    try {
+      await invoke<void>('fetch_repo', { repoName });
+      store.remoteFetchedAt[repoName] = Date.now();
+      delete store.remoteFetchErrors[repoName];
+    } catch (error) {
+      store.remoteFetchErrors[repoName] = toWtError(error).message;
+      throw error;
+    }
   }
 
   // ============================================================================
@@ -577,6 +633,7 @@ export function useWt() {
   return {
     checkWtAvailable,
     getWtVersion,
+    getBuildInfo,
     listRepositories,
     listWorktrees,
     getWorktreeStatus,
@@ -598,7 +655,9 @@ export function useWt() {
     switchServiceWorktree,
     getRecentCommits,
     getUncommittedFiles,
-    pruneRepo,
+    getPrunePlan,
+    pruneRepoConfirmed,
+    getRemovalPreflight,
     pullAllWorktrees,
     pullSelectedWorktrees,
     removeSelectedWorktrees,
@@ -610,6 +669,7 @@ export function useWt() {
     dismissOperation,
     markInterruptedOperations,
     // File system watching
+    setTrayBadge,
     startWatchingRepo,
     stopWatchingRepo,
     isWatchingRepo,
@@ -617,6 +677,7 @@ export function useWt() {
     cloneRepository,
     repairRepository,
     unlockRepository,
+    setWorktreeLock,
     openConfig,
     readConfigFile,
     updateConfigKeys,

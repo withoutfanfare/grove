@@ -31,6 +31,16 @@ const tabs: { id: HelpTab; label: string }[] = [
   { id: 'shortcuts', label: 'Shortcuts' },
 ]
 
+function navigateTabs(event: KeyboardEvent, index: number) {
+  const next = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+    Home: 0, End: tabs.length - 1 }[event.key]
+  if (next === undefined) return
+  event.preventDefault()
+  activeTab.value = tabs[next].id
+  const buttons = (event.currentTarget as HTMLElement).parentElement?.querySelectorAll('button')
+  buttons?.[next].focus()
+}
+
 // Keyboard shortcuts data
 const shortcuts = [
   { keys: ['⌘', 'N'], action: 'Create new worktree' },
@@ -39,13 +49,20 @@ const shortcuts = [
   { keys: ['⌘', 'M'], action: 'Repository management' },
   { keys: ['⌘', 'K'], action: 'Command palette' },
   { keys: ['⌘', '0'], action: 'Go to Overview' },
-  { keys: ['⌘', 'P'], action: 'Pull all worktrees' },
+  { keys: ['⌘', 'F'], action: 'Focus search' },
+  { keys: ['/'], action: 'Focus search from the worktree list' },
+  { keys: ['?'], action: 'Open Help' },
+  { keys: ['⌘', 'B'], action: 'Open focused worktree in browser' },
+  { keys: ['⌘', 'C'], action: 'Copy worktree path' },
+  { keys: ['⌘', '⇧', 'C'], action: 'Copy branch name' },
+  { keys: ['⌘', '⌥', 'C'], action: 'Copy worktree URL' },
+  { keys: ['⌘', '⇧', 'D'], action: 'Copy cd command' },
   { keys: ['⌘', 'O'], action: 'Open focused worktree in editor' },
   { keys: ['⌘', 'T'], action: 'Open focused worktree in terminal' },
   { keys: ['⌘', '⏎'], action: 'Quick Launch (editor, terminal, browser)' },
   { keys: ['Esc'], action: 'Close modal / Clear search' },
   { keys: ['↑', '↓'], action: 'Navigate repository list' },
-  { keys: ['1-9'], action: 'Quick-select repository by position' },
+  { keys: ['⌘', '1-9'], action: 'Quick-select repository by position' },
   { keys: ['Enter'], action: 'Select focused repository' },
   { keys: ['J'], action: 'Select next worktree' },
   { keys: ['K'], action: 'Select previous worktree' },
@@ -53,13 +70,13 @@ const shortcuts = [
 
 // Global shortcuts (work even when Grove is not focused)
 const globalShortcuts = [
-  { keys: ['⌃', '⇧', 'G'], action: 'Toggle Grove window (show/hide)' },
-  { keys: ['⌃', '⇧', 'W'], action: 'Quick worktree switcher' },
+  { keys: ['⌘', '⇧', 'G'], action: 'Toggle Grove window (show/hide)' },
+  { keys: ['⌘', '⇧', 'W'], action: 'Quick worktree switcher' },
 ]
 
 async function openExternalDocs() {
   try {
-    await wt.openInBrowser('https://github.com/your-org/grove#readme')
+    await wt.openInBrowser('https://github.com/withoutfanfare/grove/tree/main/docs/users')
   } catch (e) {
     console.error('Failed to open external docs:', e)
   }
@@ -78,10 +95,16 @@ async function openExternalDocs() {
 
     <div class="flex flex-col h-[500px]">
       <!-- Tab Navigation -->
-      <div class="flex items-center gap-1 pb-4 border-b border-white/[0.04] overflow-x-auto">
+      <div role="tablist" aria-label="Help topics" class="flex items-center gap-1 pb-4 border-b border-white/[0.04] overflow-x-auto">
         <button
-          v-for="tab in tabs"
+          v-for="(tab, index) in tabs"
           :key="tab.id"
+          :id="`help-tab-${tab.id}`"
+          role="tab"
+          :aria-selected="activeTab === tab.id"
+          :tabindex="activeTab === tab.id ? 0 : -1"
+          aria-controls="help-panel"
+          @keydown="navigateTabs($event, index)"
           :class="[
             'px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap flex-shrink-0',
             activeTab === tab.id
@@ -95,7 +118,7 @@ async function openExternalDocs() {
       </div>
 
       <!-- Tab Content -->
-      <div class="flex-1 overflow-y-auto pt-4 pr-2 help-scroll">
+      <div id="help-panel" role="tabpanel" :aria-labelledby="`help-tab-${activeTab}`" tabindex="0" class="flex-1 overflow-y-auto pt-4 pr-2 help-scroll">
         <!-- Getting Started -->
         <div v-if="activeTab === 'getting-started'" class="prose-help">
           <h2>Welcome to Grove</h2>
@@ -111,8 +134,7 @@ async function openExternalDocs() {
 
           <h3>Prerequisites</h3>
           <p>Before using Grove, you need at least one repository registered with <code>grove</code>:</p>
-          <pre><code>cd /path/to/your/repo
-grove setup</code></pre>
+          <pre><code>grove register /path/to/your/repo</code></pre>
           <p>The <code>grove</code> CLI is bundled with the app — no separate installation required.</p>
 
           <h3>Health Grades</h3>
@@ -128,9 +150,10 @@ grove setup</code></pre>
           <h3>Status Badges</h3>
           <p>Worktree cards may show coloured badges indicating special states:</p>
           <ul>
-            <li><strong class="text-success">Merged</strong> — Branch has been merged into the base branch and can be safely removed</li>
-            <li><strong class="text-warning">Stale</strong> — Worktree is more than 50 commits behind the base branch</li>
-            <li><strong class="text-accent">Mismatch</strong> — Directory name doesn't match the branch name, which may cause confusion</li>
+            <li><strong class="text-success">Merged</strong> — Git ancestry: the worktree's commit is contained in the base branch. It is a cleanup candidate, not proof that removal is safe; the delete checks decide that.</li>
+            <li><strong class="text-warning">Stale</strong> — Behind the base branch by more than the configured threshold. Sync it; staleness alone is not a reason to remove it.</li>
+            <li><strong class="text-accent">Mismatch</strong> — The branch has been switched since the folder was made, so the folder name no longer matches the branch. A short custom folder name is not a mismatch.</li>
+            <li><strong class="text-warning">Locked</strong> — The worktree is locked. Hover the badge to see the reason. Locked worktrees cannot be deleted.</li>
           </ul>
 
           <h3>Customise Your Workflow with Hooks</h3>
@@ -145,7 +168,7 @@ grove setup</code></pre>
           <h3>Troubleshooting</h3>
           <p><strong>No repositories showing?</strong></p>
           <ul>
-            <li>Register repositories using <code>grove setup</code> in each repo's directory</li>
+            <li>Drop the repository folder into Grove or run <code>grove register &lt;path&gt;</code></li>
             <li>Click the refresh button in the header or press <kbd>⌘R</kbd></li>
             <li>Run <code>grove repos</code> in your terminal to verify registered repositories</li>
           </ul>
@@ -164,7 +187,7 @@ grove setup</code></pre>
           <h3>Dashboard Layout</h3>
           <p>The main interface is divided into three areas:</p>
           <ul>
-            <li><strong>Sidebar</strong> — Repository list with worktree counts, recent worktrees tab, and quick-select shortcuts (1-9)</li>
+            <li><strong>Sidebar</strong> — Repository list with worktree counts, recent worktrees tab, and quick-select shortcuts (⌘1–9)</li>
             <li><strong>Header</strong> — Repository name, search bar, and action buttons (Pull All, Health, Prune, Create)</li>
             <li><strong>Main Panel</strong> — Worktree cards that expand to show detailed information</li>
           </ul>
@@ -188,13 +211,14 @@ grove setup</code></pre>
             <li><strong>Sync with Base</strong> — Rebase the branch onto the base branch (requires clean working tree)</li>
             <li><strong>Open in...</strong> — Editor, Terminal, Git Client, Browser, or Finder individually</li>
             <li><strong>Copy</strong> — Path, branch name, URL, or cd command to clipboard</li>
-            <li><strong>Delete Worktree</strong> — Remove the worktree (with confirmation)</li>
+            <li><strong>Lock Worktree / Unlock Worktree</strong> — Lock a worktree to protect it from removal. Unlocking asks for confirmation.</li>
+            <li><strong>Delete Worktree</strong> — Remove the worktree, after the removal safety check and a confirmation. Disabled while the worktree is locked, and locked worktrees cannot be ticked for batch delete.</li>
           </ul>
 
           <h3>Bulk Operations</h3>
           <ul>
             <li><strong>Pull All</strong> — Updates all worktrees in the selected repository at once, with a progress panel showing per-branch status</li>
-            <li><strong>Prune</strong> — Cleans up worktrees whose remote branches have been deleted</li>
+            <li><strong>Prune</strong> — Cleans up stale worktree references and lists local branches already merged into the base branch. Merged branches are deleted only when you confirm.</li>
           </ul>
           <p>Both operations show a progress panel with the ability to cancel, retry failed items, and resolve conflicts by opening the affected worktree in your editor or terminal.</p>
 
@@ -235,7 +259,8 @@ grove setup</code></pre>
           <p>Configuration is loaded in order, with later layers overriding earlier ones:</p>
           <ol>
             <li><strong>Global config</strong> — <code>~/.groverc</code> — applies to all repositories</li>
-            <li><strong>Repository config</strong> — <code>.groveconfig</code> in each repo — overrides for that repository</li>
+            <li><strong>Project config</strong> — <code>.groveconfig</code> in your repositories folder (<code>HERD_ROOT</code>, <code>~/Herd</code> by default) — also applies to all repositories</li>
+            <li><strong>Repository config</strong> — <code>.groveconfig</code> inside the repository's bare folder (<code>&lt;repo&gt;.git</code>) — overrides for that repository</li>
           </ol>
 
           <h3>Viewing Configuration</h3>
@@ -256,11 +281,14 @@ grove setup</code></pre>
           <h3>Common Settings</h3>
           <p>Key configuration options you can set:</p>
           <ul>
-            <li><strong>base</strong> — Default base branch for new worktrees (e.g., <code>main</code>, <code>develop</code>)</li>
-            <li><strong>remote</strong> — Default remote name (usually <code>origin</code>)</li>
-            <li><strong>url</strong> — URL template for opening worktrees in browser</li>
-            <li><strong>editor</strong> — Preferred code editor command</li>
+            <li><code>DEFAULT_BASE</code> — Default base branch for new worktrees (e.g., <code>main</code>, <code>develop</code>)</li>
+            <li><code>HERD_ROOT</code> — Folder that holds your repositories (global and project config only)</li>
+            <li><code>PROTECTED_BRANCHES</code> — Branches protected from removal and from being pruned as merged</li>
+            <li><code>GROVE_URL_SUBDOMAIN</code> — Controls the worktree's site URL</li>
+            <li><code>GROVE_STALE_THRESHOLD</code> — How far behind the base branch counts as stale (default 50)</li>
+            <li><code>DEFAULT_EDITOR</code> — Editor the CLI uses (global and project config only)</li>
           </ul>
+          <p>Repository config accepts only <code>DEFAULT_BASE</code>, <code>PROTECTED_BRANCHES</code>, <code>GROVE_URL_SUBDOMAIN</code> and <code>GROVE_STALE_THRESHOLD</code>.</p>
 
           <h3>Grove Settings</h3>
           <p>Grove's own preferences (editor, terminal, git client) are configured separately via <strong>Settings</strong> (<kbd>⌘,</kbd>). These control which applications Grove uses when opening worktrees.</p>
@@ -290,8 +318,9 @@ grove setup</code></pre>
             <li><strong>Pre-Add</strong> — Before creating a new worktree. Can abort the operation by exiting with a non-zero code.</li>
             <li><strong>Post-Add</strong> — After a new worktree is created. The most commonly used hook — perfect for project setup.</li>
             <li><strong>Post-Pull</strong> — After pulling changes. Rebuild assets, run migrations for new changes.</li>
-            <li><strong>Post-Switch</strong> — After switching branches within a worktree.</li>
+            <li><strong>Post-Switch</strong> — After <code>grove switch</code> to a worktree.</li>
             <li><strong>Post-Sync</strong> — After syncing a worktree with the base branch.</li>
+            <li><strong>Pre-Move</strong> / <strong>Post-Move</strong> — Before and after a worktree is moved or renamed. Pre-Move can abort the move. (These two are fired by the CLI; the Hooks tab does not list them yet.)</li>
             <li><strong>Pre-Rm</strong> — Before removing a worktree. Use for safety checks or pre-cleanup.</li>
             <li><strong>Post-Rm</strong> — After a worktree is removed. Clean up databases, containers, or temp files.</li>
           </ul>
@@ -299,10 +328,11 @@ grove setup</code></pre>
           <h3>Hook Scopes</h3>
           <p>Hooks can be defined at different levels, letting you share common setup across all projects while adding project-specific steps:</p>
           <ul>
-            <li><strong>Global (.d)</strong> — Scripts in <code>~/.grove/hooks/&lt;event&gt;.d/</code> that run for all repositories. Multiple scripts run in filename order.</li>
-            <li><strong>Repository (.d)</strong> — Scripts in <code>.grove/hooks/&lt;event&gt;.d/</code> within a specific repo. Run after global scripts.</li>
-            <li><strong>Single</strong> — A single hook file that replaces all .d scripts for that event.</li>
+            <li><strong>Global (.d)</strong> — Scripts in <code>~/.grove/hooks/&lt;event&gt;.d/</code> that run for all repositories.</li>
+            <li><strong>Repository (.d)</strong> — Scripts in <code>~/.grove/hooks/&lt;event&gt;.d/&lt;repo&gt;/</code>, named after the repository. They run for that repository only.</li>
+            <li><strong>Single</strong> — A single file at <code>~/.grove/hooks/&lt;event&gt;</code>. It runs first, then the .d scripts.</li>
           </ul>
+          <p>Global and repository scripts for an event are merged and run in filename order, so a repository script numbered 02 runs between global 01 and 03. If a hook fails, <code>pre-</code> hooks stop the operation; <code>post-</code> hooks only warn.</p>
           <p>For example, you might have a global post-add hook that opens the worktree in your editor, plus a repo-specific one that runs <code>composer install</code> for PHP projects.</p>
 
           <h3>Creating Hooks in Grove</h3>
@@ -318,7 +348,7 @@ grove setup</code></pre>
           <p>Hooks are standard shell scripts. A few tips:</p>
           <ul>
             <li>Start with <code>#!/bin/bash</code> and <code>set -e</code> to fail on errors</li>
-            <li>Use the provided environment variables: <code>WT_REPO_NAME</code>, <code>WT_BRANCH</code>, <code>WT_PATH</code></li>
+            <li>Use the provided environment variables: <code>GROVE_REPO</code>, <code>GROVE_BRANCH</code>, <code>GROVE_BRANCH_SLUG</code>, <code>GROVE_PATH</code>, <code>GROVE_URL</code>, <code>GROVE_DB_NAME</code> (and <code>GROVE_HOOK_NAME</code>, the event name). Removal hooks also get <code>GROVE_DROP_DB=true</code> and <code>GROVE_NO_BACKUP=true</code>, but only when those options were chosen</li>
             <li>For .d scripts, prefix filenames with two digits for ordering (e.g., <code>01-install.sh</code>, <code>02-migrate.sh</code>)</li>
             <li>Pre-hooks can prevent the operation by exiting with a non-zero status code</li>
           </ul>
@@ -328,44 +358,46 @@ grove setup</code></pre>
           <pre><code>#!/bin/bash
 set -e
 
-cd "$WT_PATH"
+cd "$GROVE_PATH"
 cp .env.example .env
 composer install
 php artisan key:generate
 php artisan migrate --seed
 npm install && npm run build
 
-echo "✓ $WT_BRANCH is ready to go"</code></pre>
+echo "✓ $GROVE_BRANCH is ready to go"</code></pre>
 
           <h3>Example: Database Per Branch</h3>
-          <p>Create an isolated database for each worktree, and drop it on removal:</p>
-          <pre><code># post_add.d/01-create-db.sh
+          <p>Create an isolated database for each worktree, and drop it on removal. Use Grove's <code>GROVE_DB_NAME</code>, which is unique to each worktree; a name built from the branch can match another worktree's (<code>feature/foo</code> and <code>feature_foo</code>).</p>
+          <pre><code># post-add.d/01-create-db.sh
 #!/bin/bash
 set -e
-DB_NAME="myapp_${WT_BRANCH//[^a-zA-Z0-9]/_}"
+DB_NAME="${GROVE_DB_NAME:?no database recorded for this worktree}"
 mysql -u root -e "CREATE DATABASE IF NOT EXISTS $DB_NAME"
-cd "$WT_PATH"
+cd "$GROVE_PATH"
 sed -i '' "s/DB_DATABASE=.*/DB_DATABASE=$DB_NAME/" .env
 php artisan migrate --seed</code></pre>
-          <pre><code># pre_rm.d/01-drop-db.sh
+          <pre><code># post-rm.d/01-drop-db.sh (runs only after the worktree is removed)
 #!/bin/bash
-DB_NAME="myapp_${WT_BRANCH//[^a-zA-Z0-9]/_}"
+[ "$GROVE_DROP_DB" = "true" ] || exit 0  # "Drop associated database" was not chosen
+[ -n "$GROVE_DB_NAME" ] || exit 0  # no database recorded for this worktree
+DB_NAME="$GROVE_DB_NAME"
 mysql -u root -e "DROP DATABASE IF EXISTS $DB_NAME"
 echo "Dropped database $DB_NAME"</code></pre>
 
           <h3>Example: Docker Environment</h3>
           <p>Manage Docker containers per worktree:</p>
-          <pre><code># post_add.d/01-docker.sh
+          <pre><code># post-add.d/01-docker.sh
 #!/bin/bash
 set -e
-cd "$WT_PATH"
+cd "$GROVE_PATH"
 docker compose up -d
-echo "Docker services started for $WT_BRANCH"</code></pre>
-          <pre><code># post_rm.d/01-docker-cleanup.sh
+echo "Docker services started for $GROVE_BRANCH"</code></pre>
+          <pre><code># post-rm.d/01-docker-cleanup.sh
 #!/bin/bash
-cd "$WT_PATH" 2>/dev/null || exit 0
+cd "$GROVE_PATH" 2>/dev/null || exit 0
 docker compose down -v
-echo "Docker services removed for $WT_BRANCH"</code></pre>
+echo "Docker services removed for $GROVE_BRANCH"</code></pre>
 
           <h3>Security</h3>
           <p>Hooks display a security status badge:</p>
@@ -422,7 +454,7 @@ echo "Docker services removed for $WT_BRANCH"</code></pre>
           </div>
 
           <p class="text-xs text-text-muted mt-4">
-            Tip: Most shortcuts work when no modal is open. Press <SKbd>?</SKbd> anywhere to see this list.
+            Tip: Most shortcuts work when no modal is open. Press <SKbd>?</SKbd> from the dashboard to see this list.
           </p>
         </div>
       </div>

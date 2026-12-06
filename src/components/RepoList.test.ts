@@ -5,9 +5,11 @@ import { nextTick } from 'vue'
 import RepoList from './RepoList.vue'
 import { useWorktreeStore } from '@/stores'
 import { mockTauriInvoke, resetTauriMocks } from '@/test/setup'
+import { useToast } from '@/composables/useToast'
 
 function mountRepoList() {
   return mount(RepoList, {
+    attachTo: document.body,
     props: { width: 300 },
     global: {
       stubs: {
@@ -18,7 +20,6 @@ function mountRepoList() {
         IconButton: true,
         SkeletonList: true,
         Skeleton: true,
-        SListRow: true,
         SIconButton: true,
         SSkeleton: true,
       },
@@ -62,12 +63,33 @@ describe('RepoList keyboard navigation (filtered/sorted)', () => {
     const wrapper = mountRepoList()
     await nextTick()
 
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
-    await nextTick()
+    const rows = wrapper.findAll<HTMLElement>('li[role="option"] > [role="button"]')
+    rows[0].element.focus()
+    await rows[0].trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(rows[1].element)
+    await rows[1].trigger('keydown', { key: 'Enter' })
+    expect(store.selectedRepoName).toBe('bravo')
+    wrapper.unmount()
+  })
 
-    // SListRow is stubbed so we verify repo list items rendered (3 items sorted)
-    const listItems = wrapper.findAll('li.relative')
-    expect(listItems.length).toBe(3)
+  it('keeps a slow backend fetch pending instead of reporting an independent timeout', async () => {
+    vi.useFakeTimers()
+    let finish!: (rows: never[]) => void
+    mockTauriInvoke.mockImplementation((command: string) => command === 'get_worktree_status'
+      ? new Promise(resolve => { finish = resolve })
+      : Promise.resolve([]))
+    const store = useWorktreeStore()
+    store.setRepositories([{ name: 'alpha', worktrees: 1 }])
+    const wrapper = mountRepoList()
+    const { toasts, removeToast } = useToast()
+    toasts.value.forEach(toast => removeToast(toast.id))
+    await wrapper.find('li.relative > *').trigger('click')
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(toasts.value.some(toast => toast.message.includes('Request timed out'))).toBe(false)
+    finish([])
+    await vi.advanceTimersByTimeAsync(0)
+    wrapper.unmount()
   })
 
   it('quick-select (Ctrl+1) targets the first filtered repo, not the raw store order', async () => {

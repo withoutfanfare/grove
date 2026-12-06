@@ -82,10 +82,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Populate the real menu in the background so startup never waits on it
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        refresh_tray_menu(&app_handle);
-    });
+    drop(refresh_tray_menu(app));
 
     log::info!("System tray set up successfully");
 
@@ -108,11 +105,7 @@ fn build_placeholder_menu(app: &AppHandle) -> Result<Menu<Wry>, Box<dyn std::err
 fn build_tray_menu(app: &AppHandle) -> Result<Menu<Wry>, Box<dyn std::error::Error>> {
     let mut menu_builder = MenuBuilder::new(app);
 
-    // Fetch repositories on a blocking thread to avoid nested runtime panic
-    let app_clone = app.clone();
-    let repos_result = std::thread::spawn(move || wt::get_repositories(&app_clone))
-        .join()
-        .map_err(|_| "Failed to fetch repositories on background thread")?;
+    let repos_result = wt::get_repositories(app);
 
     // Try to fetch repositories and their worktrees
     if let Ok(repos) = repos_result {
@@ -225,8 +218,14 @@ fn build_worktree_item(
     repo_name: &str,
     worktree: &Worktree,
 ) -> Result<tauri::menu::MenuItem<Wry>, Box<dyn std::error::Error>> {
+    let (item_id, display_name) = worktree_item(repo_name, worktree);
+    Ok(MenuItemBuilder::with_id(item_id, display_name).build(app)?)
+}
+
+fn worktree_item(repo_name: &str, worktree: &Worktree) -> (String, String) {
     // Build display name with status indicators
-    let mut display_name = worktree.branch.clone();
+    let target = wt::pull_target_label(worktree);
+    let mut display_name = if worktree.branch.is_empty() { format!("Detached HEAD — {target}") } else { target.clone() };
 
     // Add dirty indicator if worktree has uncommitted changes
     if worktree.dirty {
@@ -239,9 +238,9 @@ fn build_worktree_item(
     }
 
     // Menu item ID encodes repo:branch for the event handler
-    let item_id = format!("wt:{}:{}", repo_name, worktree.branch);
+    let item_id = format!("wt:{}:{}", repo_name, target);
 
-    Ok(MenuItemBuilder::with_id(item_id, display_name).build(app)?)
+    (item_id, display_name)
 }
 
 // ============================================================================
@@ -260,7 +259,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
             app.exit(0);
         }
         "refresh" => {
-            refresh_tray_menu(app);
+            drop(refresh_tray_menu(app));
         }
         _ if id.starts_with("wt:") => {
             // Worktree selection: "wt:repo_name:branch_name"
@@ -343,7 +342,21 @@ pub fn setup_window_close_handler(app: &AppHandle) {
 // ============================================================================
 
 /// Refresh the tray menu with current worktree data.
-pub fn refresh_tray_menu(app: &AppHandle) {
+pub fn refresh_tray_menu(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || rebuild_tray_menu(&app))
+}
+
+fn rebuild_tray_menu(app: &AppHandle) {
+    // One rebuild at a time, so a slow older listing cannot publish over a newer menu.
+    static REBUILD: Mutex<()> = Mutex::new(());
+    // A caller already waiting will read after this request was made, so it covers it.
+    static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _turn = REBUILD.lock().unwrap_or_else(|e| e.into_inner());
+    WAITING.store(false, std::sync::atomic::Ordering::SeqCst);
     let tray_id = match TRAY_ID.lock() {
         Ok(guard) => guard.clone(),
         Err(e) => e.into_inner().clone(),
@@ -354,6 +367,41 @@ pub fn refresh_tray_menu(app: &AppHandle) {
             if let Ok(menu) = build_tray_menu(app) {
                 let _ = tray.set_menu(Some(menu));
             }
+        }
+    }
+}
+
+
+fn badge_title(count: u32) -> Option<String> {
+    (count > 0).then(|| count.to_string())
+}
+
+#[tauri::command]
+pub fn set_tray_badge(app: AppHandle, count: u32) -> Result<(), crate::types::WtError> {
+    let tray = TRAY_ID.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .and_then(|id| app.tray_by_id(&tauri::tray::TrayIconId(id.clone())))
+        .ok_or_else(|| crate::types::WtError::new("TRAY_ERROR", "Menu bar icon is unavailable"))?;
+    #[cfg(not(target_os = "windows"))]
+    tray.set_title(badge_title(count)).map_err(|e| crate::types::WtError::new("TRAY_ERROR", e.to_string()))?;
+    let tip = if count == 0 { "Grove".to_string() } else { format!("Grove — {count} worktrees need attention") };
+    tray.set_tooltip(Some(tip)).map_err(|e| crate::types::WtError::new("TRAY_ERROR", e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn attention_count_shows_and_clears_the_menu_bar_title() {
+        assert_eq!(super::badge_title(3).as_deref(), Some("3"));
+        assert_eq!(super::badge_title(0), None);
+    }
+
+    #[test]
+    fn detached_menu_rows_focus_their_individual_paths() {
+        for path in ["/fixture/one", "/fixture/two"] {
+            let wt = serde_json::from_value(serde_json::json!({"branch":"","path":path,"sha":"abcd","dirty":false})).unwrap();
+            let (id, label) = super::worktree_item("repo", &wt);
+            assert_eq!(id, format!("wt:repo:{path}"));
+            assert!(label.contains(path));
         }
     }
 }

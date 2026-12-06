@@ -105,6 +105,12 @@ pub struct Worktree {
     /// Whether there's a branch mismatch
     #[serde(default)]
     pub mismatch: bool,
+    /// Whether Git has the worktree locked (`grove lock`); removal is refused until unlocked
+    #[serde(default)]
+    pub locked: bool,
+    /// Why it was locked (empty when no reason was given)
+    #[serde(default)]
+    pub lock_reason: Option<String>,
     /// Health grade (A, B, C, D, F) (H15: now a proper enum)
     #[serde(default)]
     pub health_grade: Option<HealthGrade>,
@@ -120,6 +126,19 @@ pub struct Worktree {
     /// Whether the worktree is stale (beyond the configured threshold behind base)
     #[serde(default)]
     pub stale: Option<bool>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub behind_base: Option<u32>,
+    #[serde(default)]
+    pub behind_threshold: Option<u32>,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+
 }
 
 /// Detailed dirty state breakdown from `git status --porcelain`
@@ -170,6 +189,8 @@ pub struct CreateWorktreeResponse {
 /// Result from `wt rm <repo> <branch> --json`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoveWorktreeResult {
+    #[serde(default)]
+    pub ignored_archive: String,
     /// Whether the removal succeeded
     pub success: bool,
     /// Repository name
@@ -205,6 +226,9 @@ pub struct RemoveSelectedItem {
     pub branch_deleted: bool,
     /// Outcome message (or error/cancellation reason)
     pub message: String,
+    /// Structured failure code, retained for cache reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 /// Summary of a batch remove operation
@@ -245,6 +269,19 @@ pub struct PullResult {
     pub commits_pulled: u32,
     /// Output message from git
     pub message: String,
+}
+
+/// Result from `grove lock|unlock <repo> <branch> --json`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeLockResult {
+    pub success: bool,
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+    /// The worktree's lock state after the command
+    pub locked: bool,
+    #[serde(default)]
+    pub lock_reason: String,
 }
 
 /// Result from `wt sync <repo> <branch> --json`
@@ -296,6 +333,8 @@ pub struct Branch {
     /// Branch type: local or remote (H15: now a proper enum)
     #[serde(rename = "type")]
     pub branch_type: BranchType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_gone: Option<bool>,
     /// Whether a worktree exists for this branch
     pub has_worktree: bool,
     /// Path to worktree if it exists
@@ -320,6 +359,8 @@ pub struct BranchesResult {
 /// Issue found during health check
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthIssue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Severity: warning or critical (H15: now a proper enum)
     pub severity: Severity,
     /// Worktree branch name
@@ -331,6 +372,8 @@ pub struct HealthIssue {
 /// Per-worktree health details
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Branch name
     pub branch: String,
     /// Health grade (A, B, C, D, F) (H15: now a proper enum)
@@ -361,6 +404,7 @@ pub struct HealthResult {
     pub overall_grade: HealthGrade,
     /// Overall score (0-100)
     pub overall_score: u32,
+    pub score: Option<u32>,
     /// Number of worktrees
     pub worktree_count: u32,
     /// Summary counts
@@ -456,6 +500,7 @@ pub struct PullAllResult {
 /// real-time feedback to the frontend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationProgressEvent {
+    pub operation_id: String,
     /// Operation type: "pull_all", "prune"
     pub operation: String,
     /// Current item index (1-based)
@@ -520,7 +565,7 @@ pub struct ServicesStatusResult {
 // - wt.rs: CLI execution errors
 //
 // Standard error codes:
-// - CLI_NOT_FOUND: grove CLI binary not found in PATH
+// - BUNDLED_CLI_MISSING: the Grove installation is missing its bundled executable
 // - COMMAND_FAILED: grove CLI command returned non-zero exit code
 // - PARSE_ERROR: Failed to parse JSON output from grove
 // - IO_ERROR: General I/O error (file, network, etc.)
@@ -549,11 +594,11 @@ impl WtError {
         }
     }
 
-    /// grove CLI not found in PATH
+    /// The installation is missing its bundled CLI resource
     pub fn cli_not_found() -> Self {
         Self::new(
-            "CLI_NOT_FOUND",
-            "grove CLI not found. Please ensure grove is installed and in your PATH.",
+            "BUNDLED_CLI_MISSING",
+            "The Grove installation is missing its bundled CLI. Reinstall Grove to restore it.",
         )
     }
 
@@ -693,6 +738,9 @@ pub struct OperationItem {
     /// ISO-8601 timestamp when this item completed (if completed)
     #[serde(default)]
     pub completed_at: Option<String>,
+    /// Folder the user confirmed for this item; a resumed pull refuses a branch that has moved
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 impl OperationItem {
@@ -703,6 +751,7 @@ impl OperationItem {
             status: ItemStatus::Pending,
             message: None,
             completed_at: None,
+            path: None,
         }
     }
 
@@ -734,6 +783,8 @@ impl OperationItem {
 /// resumption of interrupted operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationState {
+    #[serde(default)]
+    pub revision: u64,
     /// Unique identifier for this operation
     pub id: String,
     /// Type of operation
@@ -765,6 +816,7 @@ impl OperationState {
         let total_items = items.len() as u32;
 
         Self {
+            revision: 0,
             id: uuid::Uuid::new_v4().to_string(),
             operation_type,
             repo_name: repo_name.into(),
@@ -811,6 +863,7 @@ impl OperationState {
 
     /// Update the state timestamp
     pub fn touch(&mut self) {
+        self.revision += 1;
         self.updated_at = chrono::Utc::now().to_rfc3339();
     }
 
@@ -1083,27 +1136,6 @@ pub struct DiffStats {
 }
 
 // ============================================================================
-// Worktree Template Types
-// ============================================================================
-
-/// A worktree creation template
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorktreeTemplate {
-    /// Template name (e.g., "feature")
-    pub name: String,
-    /// Branch prefix (e.g., "feature/")
-    pub branch_prefix: String,
-    /// Default base branch (e.g., "origin/main")
-    pub default_base: String,
-    /// Optional post-create script
-    #[serde(default)]
-    pub post_create_script: Option<String>,
-    /// Whether this is a built-in template
-    #[serde(default)]
-    pub builtin: bool,
-}
-
-// ============================================================================
 // Configuration Types (M20)
 // ============================================================================
 
@@ -1118,6 +1150,9 @@ fn default_true() -> bool {
 /// replacing the previous unstructured String return type.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
+    /// Source of each effective setting, reported by the CLI resolver.
+    #[serde(default)]
+    pub config_sources: std::collections::HashMap<String, String>,
     /// Default base branch for new worktrees (e.g., "origin/staging")
     #[serde(default)]
     pub default_base_branch: Option<String>,
@@ -1238,6 +1273,14 @@ mod tests {
         assert_eq!(wt.branch, "feature/test");
         assert!(wt.dirty);
         assert_eq!(wt.health_grade, Some(HealthGrade::B));
+    }
+
+    #[test]
+    fn branch_reports_its_missing_upstream_to_the_ui() {
+        let branch: Branch = serde_json::from_value(serde_json::json!({
+            "name":"topic","type":"local","has_worktree":true,"sha":"1234567","upstream_gone":true
+        })).unwrap();
+        assert_eq!(serde_json::to_value(branch).unwrap()["upstream_gone"], true);
     }
 
     #[test]

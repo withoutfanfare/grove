@@ -58,13 +58,13 @@ onMounted(() => {
       <li v-for="recent in recentWorktrees" :key="recent.path">
         <div class="group px-3 py-2.5 rounded-lg bg-surface-overlay/50 hover:bg-surface-overlay transition-colors">
           <button class="flex items-start gap-2 w-full text-left"
-            @click="emit('navigate', recent.repo, recent.branch)">
+            @click="emit('navigate', recent.repo, recent.branch === '(detached)' ? recent.path : recent.branch)">
             <span :class="[
               'mt-1.5 w-2 h-2 rounded-full flex-shrink-0 transition-colors',
               recent.dirty ? 'bg-warning' : 'bg-success'
             ]" :title="recent.dirty ? 'Uncommitted changes' : 'Clean'" />
             <span class="flex-1 min-w-0">
-              <span class="block text-sm font-medium text-text-primary truncate">{{ recent.branch }}</span>
+              <span class="block text-sm font-medium text-text-primary truncate">{{ recent.branch === '(detached)' ? recent.path : recent.branch }}</span>
               <span class="block text-[10px] leading-4 text-text-muted truncate mt-0.5">{{ recent.repo }}</span>
               <span class="block text-[10px] leading-4 text-text-muted">{{ recent.accessed_ago }}</span>
             </span>

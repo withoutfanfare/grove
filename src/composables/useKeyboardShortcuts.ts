@@ -62,7 +62,7 @@ function isInputFocused(): boolean {
 export interface ShortcutDefinition {
   key: string
   description: string
-  action: () => void
+  action?: () => void
   /** Whether this shortcut requires the modifier key (Cmd/Ctrl) */
   requiresModifier?: boolean
   /** Whether this shortcut requires the Shift key */
@@ -132,8 +132,10 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
    * Register a keyboard shortcut
    */
   function registerShortcut(definition: ShortcutDefinition): () => void {
+    const action = definition.action
+    if (!action) return () => {}
     const handler = (event: KeyboardEvent) => {
-      if (!isEnabled.value) return
+      if (!isEnabled.value || event.defaultPrevented) return
 
       // Check if we should skip due to input focus
       if (!definition.allowInInput && isInputFocused()) return
@@ -156,6 +158,10 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
       // Check the key
       if (event.key.toLowerCase() !== definition.key.toLowerCase()) return
 
+      if (!requiresModifier && (document.querySelector('[aria-modal="true"], [role="dialog"], [role="alertdialog"]') ||
+          (['Enter', 'ArrowUp', 'ArrowDown'].includes(event.key) && event.target instanceof Element &&
+           event.target.closest('button, a[href], [role="button"], [role="menu"], [contenteditable]')))) return
+
       // Optional guard: skip entirely (no preventDefault) so native keystrokes pass through
       if (definition.enabled && !definition.enabled()) return
 
@@ -166,16 +172,16 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
       // C5 Fix: Wrap handler execution in try-catch to prevent unhandled errors
       // from crashing the app or leaving it in an inconsistent state
       try {
-        definition.action()
+        action()
       } catch (error) {
         console.error('[useKeyboardShortcuts] Handler error:', error)
       }
     }
 
-    window.addEventListener('keydown', handler, { capture: true })
+    window.addEventListener('keydown', handler)
 
     const cleanup = () => {
-      window.removeEventListener('keydown', handler, { capture: true })
+      window.removeEventListener('keydown', handler)
     }
 
     registeredShortcuts.push(cleanup)
@@ -194,44 +200,44 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     {
       key: 'r',
       description: 'Refresh current view',
-      action: () => handlers.onRefresh?.(),
+      action: handlers.onRefresh,
       requiresModifier: true,
     },
     {
       key: 'n',
       description: 'Create new worktree',
-      action: () => handlers.onCreateWorktree?.(),
+      action: handlers.onCreateWorktree,
       requiresModifier: true,
     },
     {
       key: ',',
       description: 'Open settings',
-      action: () => handlers.onOpenSettings?.(),
+      action: handlers.onOpenSettings,
       requiresModifier: true,
     },
     {
       key: "m",
       description: "Open repository management",
-      action: () => handlers.onOpenRepoManagement?.(),
+      action: handlers.onOpenRepoManagement,
       requiresModifier: true,
     },
     {
       key: 'o',
       description: 'Open in editor',
-      action: () => handlers.onOpenEditor?.(),
+      action: handlers.onOpenEditor,
       requiresModifier: true,
     },
     {
       key: 't',
       description: 'Open in terminal',
-      action: () => handlers.onOpenTerminal?.(),
+      action: handlers.onOpenTerminal,
       requiresModifier: true,
       enabled: () => handlers.onHasFocusedWorktree?.() ?? false,
     },
     {
       key: 'b',
       description: 'Open in browser',
-      action: () => handlers.onOpenBrowser?.(),
+      action: handlers.onOpenBrowser,
       requiresModifier: true,
       enabled: () => handlers.onHasFocusedWorktree?.() ?? false,
     },
@@ -239,13 +245,13 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     {
       key: 'f',
       description: 'Focus search input',
-      action: () => handlers.onFocusSearch?.(),
+      action: handlers.onFocusSearch,
       requiresModifier: true,
     },
     {
       key: '0',
       description: 'Go to Overview',
-      action: () => handlers.onGoToOverview?.(),
+      action: handlers.onGoToOverview,
       requiresModifier: true,
     },
   ]
@@ -254,7 +260,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
   const helpShortcut: ShortcutDefinition = {
     key: '?',
     description: 'Open help',
-    action: () => handlers.onOpenHelp?.(),
+    action: handlers.onOpenHelp,
     requiresModifier: false,
     requiresShift: true, // ? requires shift on most keyboards
   }
@@ -263,7 +269,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
   const searchShortcut: ShortcutDefinition = {
     key: '/',
     description: 'Focus search input',
-    action: () => handlers.onFocusSearch?.(),
+    action: handlers.onFocusSearch,
     requiresModifier: false,
   }
 
@@ -272,16 +278,16 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     {
       key: 'c',
       description: 'Copy worktree path',
-      action: () => handlers.onCopyPath?.(),
+      action: handlers.onCopyPath,
       requiresModifier: true,
       requiresShift: false,
       requiresAlt: false,
-      enabled: () => handlers.onHasFocusedWorktree?.() ?? false,
+      enabled: () => !!handlers.onHasFocusedWorktree?.() && !window.getSelection()?.toString(),
     },
     {
       key: 'c',
       description: 'Copy branch name',
-      action: () => handlers.onCopyBranch?.(),
+      action: handlers.onCopyBranch,
       requiresModifier: true,
       requiresShift: true,
       requiresAlt: false,
@@ -290,7 +296,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     {
       key: 'c',
       description: 'Copy URL',
-      action: () => handlers.onCopyUrl?.(),
+      action: handlers.onCopyUrl,
       requiresModifier: true,
       requiresShift: false,
       requiresAlt: true,
@@ -299,7 +305,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     {
       key: 'd',
       description: 'Copy cd command',
-      action: () => handlers.onCopyCdCommand?.(),
+      action: handlers.onCopyCdCommand,
       requiresModifier: true,
       requiresShift: true,
       requiresAlt: false,
@@ -311,7 +317,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
   const openAllShortcut: ShortcutDefinition = {
     key: 'Enter',
     description: 'Open all (terminal, editor, browser)',
-    action: () => handlers.onOpenAll?.(),
+    action: handlers.onOpenAll,
     requiresModifier: true,
     requiresShift: false,
     requiresAlt: false,
@@ -323,37 +329,37 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     {
       key: 'Escape',
       description: 'Close modal/panel',
-      action: () => handlers.onCloseModal?.(),
+      action: handlers.onCloseModal,
       requiresModifier: false,
     },
     {
       key: 'ArrowUp',
       description: 'Navigate up',
-      action: () => handlers.onNavigateUp?.(),
+      action: handlers.onNavigateUp,
       requiresModifier: false,
     },
     {
       key: 'ArrowDown',
       description: 'Navigate down',
-      action: () => handlers.onNavigateDown?.(),
+      action: handlers.onNavigateDown,
       requiresModifier: false,
     },
     {
       key: 'Enter',
       description: 'Select item',
-      action: () => handlers.onSelectItem?.(),
+      action: handlers.onSelectItem,
       requiresModifier: false,
     },
     {
       key: 'k',
       description: 'Select previous worktree',
-      action: () => handlers.onSelectPrevWorktree?.(),
+      action: handlers.onSelectPrevWorktree,
       requiresModifier: false,
     },
     {
       key: 'j',
       description: 'Select next worktree',
-      action: () => handlers.onSelectNextWorktree?.(),
+      action: handlers.onSelectNextWorktree,
       requiresModifier: false,
     },
   ]
@@ -364,7 +370,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     quickSelectShortcuts.push({
       key: String(i),
       description: `Quick select repository ${i}`,
-      action: () => handlers.onQuickSelect?.(i - 1),
+      action: handlers.onQuickSelect ? () => handlers.onQuickSelect!(i - 1) : undefined,
       requiresModifier: true,
     })
   }
@@ -392,7 +398,7 @@ export function useKeyboardShortcuts(handlers: KeyboardShortcutHandlers = {}) {
     registerShortcut({
       key: 'k',
       description: 'Open command palette',
-      action: () => handlers.onCommandPalette?.(),
+      action: handlers.onCommandPalette,
       requiresModifier: true,
     })
 
