@@ -453,8 +453,10 @@ pub fn write_hook(
 ) -> Result<(), WtError> {
     let (_, target, ..) = resolve_hook(path, hooks_dir, false)?;
 
-    // Write with executable permissions (0755) and backup; a symlinked hook keeps its link
-    write_text_file_atomic(&target, content, 0o755, true)?;
+    // Keep the hook's current permissions, so editing a disabled hook does not re-enable it;
+    // a symlinked hook keeps its link
+    let mode = fs::metadata(&target).map(|m| m.permissions().mode() & 0o777).unwrap_or(0o755);
+    write_text_file_atomic(&target, content, mode, true)?;
 
     Ok(())
 }
@@ -747,6 +749,18 @@ mod tests {
         set_hook_executable(link.to_str().unwrap(), false, hooks).unwrap();
         assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o644);
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn editing_a_disabled_hook_keeps_it_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("post-add.d")).unwrap();
+        let hook = dir.path().join("post-add.d/01-setup.sh");
+        fs::write(&hook, "original").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+        write_hook(hook.to_str().unwrap(), "edited", dir.path().to_str()).unwrap();
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "edited");
+        assert_eq!(fs::metadata(&hook).unwrap().permissions().mode() & 0o777, 0o644);
     }
 
     #[test]

@@ -377,6 +377,14 @@ mysql -u root -e "CREATE DATABASE IF NOT EXISTS $DB_NAME"
 cd "$GROVE_PATH"
 sed -i '' "s/DB_DATABASE=.*/DB_DATABASE=$DB_NAME/" .env
 php artisan migrate --seed</code></pre>
+          <pre><code># pre-rm.d/01-backup-db.sh (runs before removal; a failed backup stops it)
+#!/bin/bash
+set -e
+[ "$GROVE_DROP_DB" = "true" ] || exit 0  # nothing will be dropped
+[ "$GROVE_NO_BACKUP" = "true" ] && exit 0  # "Skip database backup" was chosen
+[ -n "$GROVE_DB_NAME" ] || exit 0
+mkdir -p "$HOME/.grove/db-backups"
+mysqldump -u root "$GROVE_DB_NAME" > "$HOME/.grove/db-backups/$GROVE_DB_NAME-$(date +%s).sql"</code></pre>
           <pre><code># post-rm.d/01-drop-db.sh (runs only after the worktree is removed)
 #!/bin/bash
 [ "$GROVE_DROP_DB" = "true" ] || exit 0  # "Drop associated database" was not chosen
@@ -393,10 +401,10 @@ set -e
 cd "$GROVE_PATH"
 docker compose up -d
 echo "Docker services started for $GROVE_BRANCH"</code></pre>
-          <pre><code># post-rm.d/01-docker-cleanup.sh
+          <pre><code># pre-rm.d/01-docker-cleanup.sh (pre-rm: the checkout and its compose file still exist)
 #!/bin/bash
-cd "$GROVE_PATH" 2>/dev/null || exit 0
-docker compose down -v
+cd "$GROVE_PATH" || exit 0
+docker compose down -v || true  # a teardown failure should not block removal
 echo "Docker services removed for $GROVE_BRANCH"</code></pre>
 
           <h3>Security</h3>

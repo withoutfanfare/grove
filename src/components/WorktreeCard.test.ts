@@ -332,7 +332,7 @@ describe('WorktreeCard locked worktrees', () => {
 
   it('quotes a detached worktree path in the unlock command so the shell cannot expand it', () => {
     const badge = mountLocked({ ...lockedWt, branch: '', path: "/repos/$HOME/it's" }).get('[data-testid="locked-badge"]')
-    expect(badge.attributes('title')).toContain(`git worktree unlock '/repos/$HOME/it'\\''s'`)
+    expect(badge.attributes('title')).toContain(`git -C '/repos/$HOME/it'\\''s' worktree unlock '/repos/$HOME/it'\\''s'`)
   })
 
   it('shows no Locked badge on an unlocked worktree', () => {
