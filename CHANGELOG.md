@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 6 December 2026
+
+### Added
+
+- The batch delete dialog can deselect worktrees it will skip, one at a time or all at once. They are also unticked in the main list.
+- Removing a worktree with ignored files can offer a checked archive of those files first.
+
+### Changed
+
+- Batch delete removes the worktrees that are ready without waiting for every check to finish. Blocked worktrees stay selected.
+- Updates the bundled grove command-line tool, which now publishes only recovery archives it has checked.
+
+### Fixed
+
+- Pull All and Pull selected could update a folder you never confirmed, because they matched worktrees by branch name only. Each pull, including a resumed one, now goes to the confirmed folder and is refused if the branch has moved.
+- The Help page's database example dropped a worktree's database on every removal. It now drops it only when "Drop associated database" is chosen, after the worktree is gone, and uses each worktree's own database name.
+- Switching a hook on or off could change the file a link pointed to rather than the hook. Creating a hook in a linked event folder is now refused.
+- A removal preview that stalls now stops after a minute.
+- Fixes to refreshing, pulls, the delete dialogs, the health report and the PR lookup. The lookup now says when `gh` is not installed.
+- A locked worktree with no branch shows the safely quoted `git worktree unlock` command to unlock it.
+
 ## [0.5.0] - 30 November 2026
 
 ### Added
