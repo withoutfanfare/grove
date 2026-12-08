@@ -383,8 +383,9 @@ set -e
 [ "$GROVE_DROP_DB" = "true" ] || exit 0  # nothing will be dropped
 [ "$GROVE_NO_BACKUP" = "true" ] && exit 0  # "Skip database backup" was chosen
 [ -n "$GROVE_DB_NAME" ] || exit 0
+umask 077  # backups readable only by you
 mkdir -p "$HOME/.grove/db-backups"
-mysqldump -u root "$GROVE_DB_NAME" > "$HOME/.grove/db-backups/$GROVE_DB_NAME-$(date +%s).sql"</code></pre>
+mysqldump -u root --routines --events "$GROVE_DB_NAME" > "$HOME/.grove/db-backups/$GROVE_DB_NAME-$(date +%s).sql"</code></pre>
           <pre><code># post-rm.d/01-drop-db.sh (runs only after the worktree is removed)
 #!/bin/bash
 [ "$GROVE_DROP_DB" = "true" ] || exit 0  # "Drop associated database" was not chosen
@@ -404,8 +405,12 @@ echo "Docker services started for $GROVE_BRANCH"</code></pre>
           <pre><code># pre-rm.d/01-docker-cleanup.sh (pre-rm: the checkout and its compose file still exist)
 #!/bin/bash
 cd "$GROVE_PATH" || exit 0
-docker compose down -v || true  # a teardown failure should not block removal
-echo "Docker services removed for $GROVE_BRANCH"</code></pre>
+# No -v: named volumes (and any data in them) are kept. A failure warns but does not block removal.
+if docker compose down; then
+  echo "Docker services removed for $GROVE_BRANCH"
+else
+  echo "Warning: Docker teardown failed; project $(basename "$GROVE_PATH") may still be running" >&2
+fi</code></pre>
 
           <h3>Security</h3>
           <p>Hooks display a security status badge:</p>
