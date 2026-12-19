@@ -368,7 +368,7 @@ npm install && npm run build
 echo "✓ $GROVE_BRANCH is ready to go"</code></pre>
 
           <h3>Example: Database Per Branch</h3>
-          <p>Create an isolated database for each worktree, and drop it on removal. Use Grove's <code>GROVE_DB_NAME</code>, which is unique to each worktree; a name built from the branch can match another worktree's (<code>feature/foo</code> and <code>feature_foo</code>).</p>
+          <p>Create an isolated database for each worktree, and drop it on removal. Use Grove's <code>GROVE_DB_NAME</code>, which is unique to each worktree; a name built from the branch can match another worktree's (<code>feature/foo</code> and <code>feature_foo</code>). Before removing a worktree with its database, stop anything still writing to it, such as queue workers and MySQL events: changes made after the backup are lost when the database is dropped.</p>
           <pre><code># post-add.d/01-create-db.sh
 #!/bin/bash
 set -e
@@ -385,7 +385,10 @@ set -e
 [ -n "$GROVE_DB_NAME" ] || exit 0
 umask 077  # backups readable only by you
 mkdir -p "$HOME/.grove/db-backups"
-mysqldump -u root --routines --events "$GROVE_DB_NAME" > "$HOME/.grove/db-backups/$GROVE_DB_NAME-$(date +%s).sql"</code></pre>
+BACKUP="$HOME/.grove/db-backups/$GROVE_DB_NAME-$(date +%s).sql"
+# Only a complete dump gets the final name
+mysqldump -u root --routines --events "$GROVE_DB_NAME" > "$BACKUP.partial" || { rm -f "$BACKUP.partial"; exit 1; }
+mv "$BACKUP.partial" "$BACKUP"</code></pre>
           <pre><code># post-rm.d/01-drop-db.sh (runs only after the worktree is removed)
 #!/bin/bash
 [ "$GROVE_DROP_DB" = "true" ] || exit 0  # "Drop associated database" was not chosen
@@ -395,21 +398,24 @@ mysql -u root -e "DROP DATABASE IF EXISTS $DB_NAME"
 echo "Dropped database $DB_NAME"</code></pre>
 
           <h3>Example: Docker Environment</h3>
-          <p>Manage Docker containers per worktree:</p>
+          <p>Manage Docker containers per worktree. Both scripts pass <code>GROVE_DB_NAME</code> as the Compose project name, because it is unique to each worktree; without it, checkouts whose compose file or <code>.env</code> sets a fixed name share one set of containers. Use the same <code>-p</code> name when you run <code>docker compose</code> yourself.</p>
           <pre><code># post-add.d/01-docker.sh
 #!/bin/bash
 set -e
 cd "$GROVE_PATH"
-docker compose up -d
+docker compose -p "${GROVE_DB_NAME:?no database recorded for this worktree}" up -d
 echo "Docker services started for $GROVE_BRANCH"</code></pre>
-          <pre><code># pre-rm.d/01-docker-cleanup.sh (pre-rm: the checkout and its compose file still exist)
+          <pre><code># pre-rm.d/00-docker-cleanup.sh (pre-rm: the checkout and its compose file still exist)
+# 00 stops containers before 01-backup-db.sh runs. If the database itself runs in Docker, use 02 instead.
 #!/bin/bash
 cd "$GROVE_PATH" || exit 0
+# Unknown project: never fall back to a name other checkouts may share
+[ -n "$GROVE_DB_NAME" ] || { echo "Warning: no database recorded; Docker containers left running" >&2; exit 0; }
 # No -v: named volumes (and any data in them) are kept. A failure warns but does not block removal.
-if docker compose down; then
+if docker compose -p "$GROVE_DB_NAME" down; then
   echo "Docker services removed for $GROVE_BRANCH"
 else
-  echo "Warning: Docker teardown failed; project $(basename "$GROVE_PATH") may still be running" >&2
+  echo "Warning: Docker teardown failed; project $GROVE_DB_NAME may still be running" >&2
 fi</code></pre>
 
           <h3>Security</h3>
