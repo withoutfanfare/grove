@@ -448,10 +448,11 @@ export function useWt() {
   async function setWorktreeLock(
     repo: string,
     branch: string,
+    path: string,
     locked: boolean,
     reason?: string
   ): Promise<WorktreeLockResult> {
-    return await invoke<WorktreeLockResult>('set_worktree_lock', { repo, branch, locked, reason: reason ?? null });
+    return await invoke<WorktreeLockResult>('set_worktree_lock', { repo, branch, path, locked, reason: reason ?? null });
   }
 
   async function unlockRepository(repoName: string): Promise<UnlockResult> {

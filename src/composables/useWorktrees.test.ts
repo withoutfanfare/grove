@@ -442,9 +442,18 @@ describe('review fixes (30 Nov 2026)', () => {
     const { toasts } = useToast()
     toasts.value = []
     const { setWorktreeLock } = useWorktrees()
-    expect(await setWorktreeLock('demo', 'topic', false)).toBe(false)
+    expect(await setWorktreeLock('demo', 'topic', '/r/demo-worktrees/topic', false)).toBe(false)
     expect(toasts.value.some(t => t.variant === 'error' && t.message.includes('dialog unavailable'))).toBe(true)
     expect(mockTauriInvoke.mock.calls.some(([command]) => command === 'set_worktree_lock')).toBe(false)
+  })
+
+  it('locks by folder, so a detached worktree can be locked and a moved branch is not', async () => {
+    vi.mocked(ask).mockResolvedValueOnce(true)
+    mockTauriInvoke.mockImplementation(async (command: string) =>
+      command === 'set_worktree_lock' ? { success: true, repo: 'demo', branch: '', path: '/r/spike', locked: false, lock_reason: '' } : [])
+    const { setWorktreeLock } = useWorktrees()
+    expect(await setWorktreeLock('demo', '', '/r/spike', false)).toBe(true)
+    expect(mockTauriInvoke).toHaveBeenCalledWith('set_worktree_lock', { repo: 'demo', branch: '', path: '/r/spike', locked: false, reason: null })
   })
 
   it('drops a queued refresh when the cache is reset before it fires', async () => {

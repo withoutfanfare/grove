@@ -169,9 +169,11 @@ A locked worktree is refused even with `-f`: the command fails with `WORKTREE_LO
 ### `grove lock` and `grove unlock`
 
 ```bash
-grove lock <repo> <branch> [reason] --json
-grove unlock <repo> <branch> --json
+grove lock --path=<folder> <repo> <branch> [reason] --json
+grove unlock --path=<folder> <repo> <branch> --json
 ```
+
+Grove always passes `--path=`, so the command acts on the worktree the user confirmed. With a branch, it fails with `WORKTREE_NOT_FOUND` (exit 3) if the branch is no longer checked out in that folder. For a detached worktree, Grove passes `''` as the branch when it gives a lock reason, and leaves the branch out otherwise.
 
 Response: `{ "success": true, "repo", "branch", "path", "locked": boolean, "lock_reason": string }`.
 

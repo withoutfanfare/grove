@@ -252,13 +252,11 @@ async function handleSync() {
 
 const isLocked = computed(() => props.worktree.locked === true)
 const lockTitle = computed(() =>
-  `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it` +
-  // shortcut: Grove can only unlock by branch; drop this once grove unlock accepts a folder path.
-  (props.worktree.branch ? '.' : ` with: git worktree unlock '${props.worktree.path.replace(/'/g, `'\\''`)}'`)
+  `Locked${props.worktree.lock_reason ? `: ${props.worktree.lock_reason}` : ''}. Grove will not delete it until you unlock it.`
 )
 
 function handleToggleLock() {
-  void setWorktreeLock(props.repoName, props.worktree.branch, !isLocked.value)
+  void setWorktreeLock(props.repoName, props.worktree.branch, props.worktree.path, !isLocked.value)
 }
 
 function handleDelete() {
@@ -640,7 +638,7 @@ async function handleOpenAll() {
             <SDivider />
 
             <!-- Lock: stops Grove deleting this worktree by mistake -->
-            <DropdownItem v-if="worktree.branch" :disabled="isBusy" @click="() => { handleToggleLock(); close() }">
+            <DropdownItem :disabled="isBusy" @click="() => { handleToggleLock(); close() }">
               <svg class="w-4 h-4 text-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path v-if="isLocked" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z" />
                 <path v-else stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />

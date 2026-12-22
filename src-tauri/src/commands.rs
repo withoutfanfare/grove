@@ -834,17 +834,18 @@ pub async fn sync_worktree(
 /// Lock or unlock a worktree (`grove lock` / `grove unlock`)
 ///
 /// A locked worktree cannot be removed by grove (with any flags) until it is unlocked.
-/// Callable from frontend as: invoke('set_worktree_lock', { repo, branch, locked, reason })
+/// Callable from frontend as: invoke('set_worktree_lock', { repo, branch, path, locked, reason })
 #[command]
 pub async fn set_worktree_lock(
     repo: String,
     branch: String,
+    path: String,
     locked: bool,
     reason: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<WorktreeLockResult, WtError> {
     spawn_blocking(move || {
-        wt::set_worktree_lock(&app, &repo, &branch, locked, reason.as_deref().unwrap_or(""))
+        wt::set_worktree_lock(&app, &repo, &branch, &path, locked, reason.as_deref().unwrap_or(""))
     })
         .await
         .map_err(|e| WtError {
